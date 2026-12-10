@@ -18,6 +18,9 @@ pub struct Root {
     pub secrets: Option<SopsConfig>,
     #[serde(default, rename = "rawUci")]
     pub raw_uci: Option<Vec<String>>,
+    /// Named sections to delete, as `config.section`; the guard makes it idempotent.
+    #[serde(default, rename = "remove")]
+    pub remove: Option<Vec<String>>,
     #[serde(default, rename = "files")]
     pub files: Option<Vec<File>>,
 }
@@ -109,6 +112,7 @@ impl std::fmt::Debug for Root {
                     .as_ref()
                     .map(|r| format!("<{} redacted>", r.len())),
             )
+            .field("remove", &self.remove)
             .field(
                 "files",
                 &self
@@ -261,25 +265,54 @@ impl std::fmt::Debug for Section {
 }
 
 /// Redacting Debug: `content` is the full file body and may be a secret.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub path: String,
+    /// Local path read into `content` before validation; binary is base64-encoded.
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub content: FileContent,
     #[serde(default)]
     pub executable: bool,
     #[serde(default)]
     pub checksum: Option<String>,
+    /// Octal, e.g. `"0600"`; `mode_bits` supplies the default.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Set by interpolation; never read from the JSON.
+    #[serde(skip)]
+    pub secret_bearing: bool,
+}
+
+impl File {
+    /// Explicit mode, else `0600` for a body interpolation filled, else `0755`
+    /// when executable, else `0644`.
+    pub fn mode_bits(&self) -> u32 {
+        self.mode
+            .as_deref()
+            .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+            .unwrap_or(if self.secret_bearing {
+                0o600
+            } else if self.executable {
+                0o755
+            } else {
+                0o644
+            })
+    }
 }
 
 impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("File")
             .field("path", &self.path)
+            .field("source", &self.source)
             .field("content", &self.content)
             .field("executable", &self.executable)
             .field("checksum", &self.checksum)
+            .field("mode", &self.mode)
+            .field("secret_bearing", &self.secret_bearing)
             .finish()
     }
 }
@@ -405,11 +438,15 @@ mod tests {
             ssh_keys: vec!["ssh-ed25519 AAAASECRETPUBLICKEY user@host".into()],
             secrets: None,
             raw_uci: Some(vec!["uci set network.lan.key='ANOTHER_SECRET'".into()]),
+            remove: None,
             files: Some(vec![File {
                 path: "/etc/secret.conf".into(),
                 content: FileContent::Text("LEAKED_FILE_BODY".into()),
                 executable: false,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
         };
 
@@ -464,6 +501,9 @@ mod tests {
             content: FileContent::Text("LEAKED_BODY".into()),
             executable: true,
             checksum: Some("abc123".into()),
+            source: None,
+            mode: None,
+            secret_bearing: false,
         };
         let file_dbg = format!("{file:?}");
         assert!(
@@ -554,6 +594,17 @@ mod tests {
         let file =
             serde_json::from_str::<File>(r#"{"path":"/x","content":{"base64":"AAAA"}}"#).unwrap();
         assert_eq!(file.content, FileContent::Base64("AAAA".into()));
+    }
+
+    #[test]
+    fn file_mode_deserializes_and_defaults() {
+        let file = serde_json::from_str::<File>(r#"{"path":"/x","mode":"0600"}"#).unwrap();
+        assert_eq!(file.mode.as_deref(), Some("0600"));
+        assert_eq!(file.mode_bits(), 0o600);
+        assert!(!file.secret_bearing, "the JSON never sets this");
+
+        let plain = serde_json::from_str::<File>(r#"{"path":"/x"}"#).unwrap();
+        assert_eq!(plain.mode_bits(), 0o644);
     }
 
     #[test]

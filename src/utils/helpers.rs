@@ -20,6 +20,30 @@ pub(crate) fn shell_quote(s: &str) -> String {
     out
 }
 
+/// Standard base64 with `=` padding, for inlining a binary `source` file.
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[(n >> 18) as usize & 0x3f] as char);
+        out.push(TABLE[(n >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub(crate) fn extract_package_name(file_name: &str) -> &str {
     let without_ext = file_name
         .strip_suffix(".ipk")
@@ -58,6 +82,19 @@ mod tests {
         out.clear();
         push_escaped_single_quotes(&mut out, "it's");
         assert_eq!(out, "it'\\''s");
+    }
+
+    #[test]
+    fn base64_encode_pads_like_the_standard() {
+        for (input, expected) in [
+            (b"".as_slice(), ""),
+            (b"a".as_slice(), "YQ=="),
+            (b"hello".as_slice(), "aGVsbG8="),
+            (&[0x00, 0xff][..], "AP8="),
+            (&[0xff, 0xfe, 0xfd][..], "//79"),
+        ] {
+            assert_eq!(base64_encode(input), expected);
+        }
     }
 
     #[test]

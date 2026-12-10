@@ -1,4 +1,4 @@
-use crate::config::models::{Root, Section};
+use crate::config::models::{FileContent, Root, Section};
 use crate::config::package::{PackageAction, RemotePath};
 use crate::utils::error::ConfigError;
 use serde_json::Value;
@@ -168,7 +168,7 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                     if arr.is_empty() {
                         return Err(super::super::utils::error::ConfigError::Validation(
                             format!(
-                                "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To remove a section, omit it from your Nix configuration."
+                                "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To delete a section, list it in `uci.remove`."
                             ),
                         ));
                     }
@@ -280,6 +280,53 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                     ),
                 ));
             }
+            if let Some(mode) = &file.mode
+                && !is_valid_file_mode(mode)
+            {
+                return Err(super::super::utils::error::ConfigError::Validation(
+                    format!("files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"),
+                ));
+            }
+            if let FileContent::Base64(payload) = &file.content
+                && !is_valid_base64(payload)
+            {
+                return Err(super::super::utils::error::ConfigError::Validation(
+                    format!(
+                        "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
+                    ),
+                ));
+            }
+        }
+    }
+
+    validate_remove(root)?;
+    Ok(())
+}
+
+/// Only named sections qualify: an anonymous one has no stable identity to delete by.
+fn validate_remove(root: &Root) -> Result<(), super::super::utils::error::ConfigError> {
+    for (i, entry) in root.remove.iter().flatten().enumerate() {
+        let Some((config, section)) = entry.split_once('.') else {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!("remove[{i}] must be 'config.section', got: {entry}"),
+            ));
+        };
+        if !is_valid_config_name(config) || !is_valid_uci_identifier(section) {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!(
+                    "remove[{i}] must name a named section as 'config.section' \
+                 (config [a-zA-Z0-9_-], section [a-zA-Z0-9_]), got: {entry}"
+                ),
+            ));
+        }
+        if root
+            .settings
+            .get(config)
+            .is_some_and(|sections| sections.contains_key(section))
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!("remove[{i}] deletes '{entry}', which settings also declares"),
+            ));
         }
     }
     Ok(())
@@ -302,6 +349,35 @@ fn is_valid_authorized_key(line: &str) -> bool {
     line.split_whitespace().count() >= 2
 }
 
+/// Octal permission bits, e.g. `"0600"`.
+fn is_valid_file_mode(mode: &str) -> bool {
+    !mode.is_empty()
+        && mode.len() <= 4
+        && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && u32::from_str_radix(mode, 8).is_ok_and(|bits| bits <= 0o7777)
+}
+
+/// Standard base64 with padding; whitespace is ignored the way `base64 -d` does.
+fn is_valid_base64(payload: &str) -> bool {
+    let compact: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return true;
+    }
+    if !compact.len().is_multiple_of(4) {
+        return false;
+    }
+    let pad = compact.iter().rev().take_while(|b| **b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    compact[..compact.len() - pad]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+}
+
 /// SHA-256 digest: exactly 64 hex digits (case-insensitive), per NIST FIPS 180-4.
 fn is_valid_sha256(sum: &str) -> bool {
     sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())
@@ -322,6 +398,7 @@ mod tests {
             ssh_keys: vec![],
             secrets: None,
             raw_uci: None,
+            remove: None,
             files: None,
         }
     }
@@ -380,6 +457,80 @@ mod tests {
             format!("{err}").contains(expected),
             "expected '{expected}' in '{err}'"
         );
+    }
+
+    #[test]
+    fn file_mode_must_be_octal_permission_bits() {
+        for mode in ["0", "0600", "0644", "0755", "7777"] {
+            let mut root = empty_root();
+            root.files = Some(vec![crate::config::models::File {
+                path: "/etc/x".into(),
+                mode: Some(mode.into()),
+                ..Default::default()
+            }]);
+            assert!(validate_root(&root).is_ok(), "{mode:?} must be accepted");
+        }
+        for mode in ["", "800", "0999", "abc", "12345", "-644"] {
+            let mut root = empty_root();
+            root.files = Some(vec![crate::config::models::File {
+                path: "/etc/x".into(),
+                mode: Some(mode.into()),
+                ..Default::default()
+            }]);
+            assert_rejects(&root, "mode must be octal");
+        }
+    }
+
+    #[test]
+    fn file_base64_is_validated_before_deploy() {
+        for payload in ["", "aGVsbG8=", "AAAA", "AA==", "aGVs bG8="] {
+            let mut root = empty_root();
+            root.files = Some(vec![crate::config::models::File {
+                path: "/etc/x".into(),
+                content: crate::config::models::FileContent::Base64(payload.into()),
+                ..Default::default()
+            }]);
+            assert!(validate_root(&root).is_ok(), "{payload:?} must be accepted");
+        }
+        for payload in ["aGVsbG8", "!!!!", "A===", "A=A=", "AA===="] {
+            let mut root = empty_root();
+            root.files = Some(vec![crate::config::models::File {
+                path: "/etc/x".into(),
+                content: crate::config::models::FileContent::Base64(payload.into()),
+                ..Default::default()
+            }]);
+            assert_rejects(&root, "not valid base64");
+        }
+    }
+
+    #[test]
+    fn remove_accepts_a_named_section() {
+        let mut root = empty_root();
+        root.remove = Some(vec!["network.old".into()]);
+        assert!(validate_root(&root).is_ok());
+    }
+
+    #[test]
+    fn remove_rejects_anything_but_config_dot_section() {
+        for entry in [
+            "network",
+            "network.@interface[0]",
+            "network.old.extra",
+            "3network.old",
+            "network.3old",
+            "network.old-name",
+        ] {
+            let mut root = empty_root();
+            root.remove = Some(vec![entry.into()]);
+            assert!(validate_root(&root).is_err(), "{entry:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn remove_rejects_a_section_settings_also_declares() {
+        let mut root = named_cfg("network", "lan", "interface", IndexMap::new());
+        root.remove = Some(vec!["network.lan".into()]);
+        assert_rejects(&root, "which settings also declares");
     }
 
     #[test]
@@ -641,6 +792,9 @@ mod tests {
             content: crate::config::models::FileContent::Text(String::new()),
             executable: false,
             checksum: checksum.map(|s| s.to_string()),
+            source: None,
+            mode: None,
+            secret_bearing: false,
         }]);
         root
     }
@@ -711,6 +865,9 @@ mod tests {
                 content: FileContent::Text(String::new()),
                 executable: false,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
             ..empty_root()
         };
@@ -722,6 +879,9 @@ mod tests {
                 content: FileContent::Text("x".into()),
                 executable: false,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
             ..empty_root()
         };
@@ -733,6 +893,9 @@ mod tests {
                 content: FileContent::Text("x".into()),
                 executable: false,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
             ..empty_root()
         };

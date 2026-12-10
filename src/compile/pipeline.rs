@@ -3,10 +3,11 @@ use crate::compile::secrets::SecretMap;
 use crate::compile::secrets::{
     SecretPolicy, decrypt_sops_mem, load_secrets_dir, merge_secrets, resolve_secrets,
 };
-use crate::config::models::{PkgBackend, Root};
+use crate::config::models::{FileContent, PkgBackend, Root};
 use crate::config::validation::validate_root;
 use crate::utils::error::ConfigError;
-use std::collections::{BTreeSet, HashMap};
+use crate::utils::helpers::base64_encode;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 pub struct CompiledConfig {
@@ -61,7 +62,8 @@ pub fn compile_config(
     backend: Option<PkgBackend>,
 ) -> Result<CompiledConfig, ConfigError> {
     let file = std::fs::File::open(json_path)?;
-    let root: crate::config::models::Root = serde_json::from_reader(std::io::BufReader::new(file))?;
+    let mut root: Root = serde_json::from_reader(std::io::BufReader::new(file))?;
+    resolve_file_sources(&mut root, json_path)?;
     validate_root(&root)?;
 
     let strict = policy != SecretPolicy::KeepPlaceholders;
@@ -128,6 +130,41 @@ pub fn compile_config(
     })
 }
 
+/// Replace each `source` with the file's bytes, so validation and rendering see
+/// a plain `content`. A relative path resolves against the JSON's directory.
+fn resolve_file_sources(root: &mut Root, json_path: &Path) -> Result<(), ConfigError> {
+    let Some(files) = root.files.as_mut() else {
+        return Ok(());
+    };
+    let base = json_path.parent().unwrap_or_else(|| Path::new("."));
+    for (i, file) in files.iter_mut().enumerate() {
+        let Some(source) = file.source.take() else {
+            continue;
+        };
+        let occupied = match &file.content {
+            FileContent::Text(text) => !text.is_empty(),
+            FileContent::Base64(data) => !data.is_empty(),
+        };
+        if occupied {
+            return Err(ConfigError::Validation(format!(
+                "files[{i}] sets `source` together with `content` or `base64`"
+            )));
+        }
+        let path = base.join(&source);
+        let bytes = std::fs::read(&path).map_err(|e| {
+            ConfigError::Validation(format!(
+                "files[{i}].source '{}' cannot be read: {e}",
+                path.display()
+            ))
+        })?;
+        file.content = match String::from_utf8(bytes) {
+            Ok(text) => FileContent::Text(text),
+            Err(e) => FileContent::Base64(base64_encode(e.as_bytes())),
+        };
+    }
+    Ok(())
+}
+
 fn raw_uci_config_name(line: &str) -> Option<&str> {
     let trimmed = line.trim();
     let config = if let Some(rest) = trimmed.strip_prefix("uci set ") {
@@ -164,8 +201,47 @@ pub fn render_uci_plan(root: &Root) -> String {
     try_render_uci_plan(root).expect("validated root must serialize")
 }
 
+/// Guarded deletes for `remove`; the guard makes a redeploy a no-op.
+fn render_removals(out: &mut String, root: &Root) {
+    let Some(remove) = root.remove.as_deref() else {
+        return;
+    };
+    if remove.is_empty() {
+        return;
+    }
+
+    let mut by_config: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in remove {
+        if let Some((config, section)) = entry.split_once('.') {
+            by_config.entry(config).or_default().insert(section);
+        }
+    }
+
+    out.push_str("\n# Remove named sections listed in `remove`\n");
+    for (config, sections) in by_config {
+        // A config with a typed body commits at the end of its own block.
+        let commit_here = root.settings.get(config).is_none_or(|s| s.is_empty());
+        if commit_here {
+            out.push_str("_nuci_removed=0\n");
+        }
+        for section in sections {
+            let key = format!("{config}.{section}");
+            let mark = if commit_here { " _nuci_removed=1;" } else { "" };
+            out.push_str(&format!(
+                "if uci -q get {key} >/dev/null 2>&1; then uci -q delete {key};{mark} fi\n"
+            ));
+        }
+        if commit_here {
+            out.push_str(&format!(
+                "if [ \"$_nuci_removed\" = 1 ]; then uci commit {config}; fi\n"
+            ));
+        }
+    }
+}
+
 fn try_render_uci_plan(root: &Root) -> Result<String, ConfigError> {
     let mut plan = String::with_capacity(4096);
+    render_removals(&mut plan, root);
     serialize_uci(&mut plan, &root.settings)?;
 
     let Some(raw) = &root.raw_uci else {
@@ -201,6 +277,128 @@ mod tests {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(s.as_bytes()).unwrap();
         f
+    }
+
+    #[test]
+    fn remove_renders_a_guarded_delete_and_commits_an_unmanaged_config() {
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {},
+                "remove": [ "network.old", "network.legacy" ]
+            }"#,
+        );
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        assert!(
+            out.uci_batch.contains(
+                "if uci -q get network.legacy >/dev/null 2>&1; then uci -q delete network.legacy; _nuci_removed=1; fi"
+            ),
+            "{}",
+            out.uci_batch
+        );
+        assert!(
+            out.uci_batch
+                .contains("if [ \"$_nuci_removed\" = 1 ]; then uci commit network; fi"),
+            "{}",
+            out.uci_batch
+        );
+    }
+
+    #[test]
+    fn remove_leaves_the_commit_to_a_config_that_has_a_body() {
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": { "network": { "lan": { "_type": "interface" } } },
+                "remove": [ "network.old" ]
+            }"#,
+        );
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        assert!(
+            out.uci_batch.contains(
+                "if uci -q get network.old >/dev/null 2>&1; then uci -q delete network.old; fi"
+            ),
+            "{}",
+            out.uci_batch
+        );
+        assert!(
+            !out.uci_batch.contains("_nuci_removed"),
+            "the typed block already commits:\n{}",
+            out.uci_batch
+        );
+        let removal = out.uci_batch.find("network.old").unwrap();
+        let typed = out.uci_batch.find("touch /etc/config/network").unwrap();
+        assert!(removal < typed, "removals must precede the typed block");
+    }
+
+    #[test]
+    fn file_source_is_inlined_from_the_json_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body.txt"), "hello from source\n").unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/x","source":"body.txt"}]}"#,
+        )
+        .unwrap();
+
+        let out = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        let files = out.resolved_root.files.unwrap();
+        assert_eq!(
+            files[0].content,
+            crate::config::models::FileContent::Text("hello from source\n".into())
+        );
+        assert!(files[0].source.is_none());
+    }
+
+    #[test]
+    fn file_source_binary_is_base64_encoded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("blob"), [0x00u8, 0xff]).unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/x","source":"blob"}]}"#,
+        )
+        .unwrap();
+
+        let out = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        let files = out.resolved_root.files.unwrap();
+        assert_eq!(
+            files[0].content,
+            crate::config::models::FileContent::Base64("AP8=".into())
+        );
+    }
+
+    #[test]
+    fn missing_file_source_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/x","source":"nope"}]}"#,
+        )
+        .unwrap();
+
+        let err = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
+        assert!(format!("{err}").contains("cannot be read"), "{err}");
+    }
+
+    #[test]
+    fn file_source_conflicts_with_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body.txt"), "x").unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/x","source":"body.txt","content":"inline"}]}"#,
+        )
+        .unwrap();
+
+        let err = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
+        assert!(format!("{err}").contains("together with"), "{err}");
     }
 
     #[test]

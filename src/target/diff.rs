@@ -8,9 +8,7 @@ use crate::config::package::PackageAction;
 use crate::config::uci_key::anonymous_section_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::deploy::{SshExec, secret_policy};
-use crate::target::desired::{
-    Desired, LIST_SEP, desired, protected_undeclared_types, raw_uci_configs,
-};
+use crate::target::desired::{Desired, LIST_SEP, declared_list_types, desired, raw_uci_configs};
 use crate::utils::error::ConfigError;
 
 pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
@@ -152,6 +150,13 @@ fn removed_under(key: &str, removed: &BTreeSet<String>) -> bool {
     }
 }
 
+/// `config.section` for a `uci show` key, named or `@type[N]`.
+fn section_root(key: &str) -> Option<String> {
+    let (config, rest) = key.split_once('.')?;
+    let section = rest.split('.').next()?;
+    Some(format!("{config}.{section}"))
+}
+
 fn sanitize_uci_value(v: &str) -> String {
     let trimmed = v.trim();
     match split_uci_quoted(trimmed) {
@@ -246,10 +251,22 @@ pub(crate) fn run_with(
     )
     .map;
 
-    let protected = protected_undeclared_types(&compiled.resolved_root.settings, raw_uci);
+    let wiped = declared_list_types(&compiled.resolved_root.settings);
 
     let mut configs: BTreeSet<String> = compiled.resolved_root.settings.keys().cloned().collect();
     configs.extend(raw_uci_configs(raw_uci));
+    let remove_targets: BTreeSet<String> = compiled
+        .resolved_root
+        .remove
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    configs.extend(
+        remove_targets
+            .iter()
+            .filter_map(|entry| entry.split_once('.').map(|(config, _)| config.to_string())),
+    );
     let managed: Vec<&str> = configs.iter().map(String::as_str).collect();
 
     if managed.is_empty() {
@@ -337,14 +354,17 @@ pub(crate) fn run_with(
         );
     }
 
+    // Deploy replaces a declared list wholesale and deletes only what `remove`
+    // names or a raw line deletes; anything else on the target survives.
+    let deletes = |key: &str| -> bool {
+        removed_under(key, &removed)
+            || section_root(key).is_some_and(|root| remove_targets.contains(&root))
+            || anonymous_section_type(key)
+                .is_some_and(|(config, ty)| wiped.contains(&format!("{config}.@{ty}")))
+    };
+
     for key in all_keys {
-        // A raw line protects a type from the orphan wipe, so its other sections
-        // survive deploy: only what the raw lines touch is a real change.
-        if !desired_map.contains_key(key)
-            && let Some((config, ty)) = anonymous_section_type(key)
-            && protected.contains(&format!("{config}.@{ty}"))
-            && !removed_under(key, &removed)
-        {
+        if !desired_map.contains_key(key) && !deletes(key) {
             ignored += 1;
             continue;
         }
@@ -404,7 +424,7 @@ pub(crate) fn run_with(
     if ignored > 0 {
         let _ = writeln!(
             out,
-            "\x1b[90m{ignored} key(s) of a rawUci-protected type were ignored.\x1b[0m"
+            "\x1b[90m{ignored} key(s) deploy leaves untouched were ignored.\x1b[0m"
         );
     }
 
@@ -647,6 +667,70 @@ mod tests {
     }
 
     #[test]
+    fn remove_target_is_reported_without_touching_its_siblings() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{},"remove":["network.old"]}"#,
+            "network.old=interface\nnetwork.old.disabled='1'\nnetwork.wan=interface",
+        );
+        assert!(report.contains("- network.old=interface"), "{report}");
+        assert!(report.contains("- network.old.disabled=1"), "{report}");
+        assert!(!report.contains("network.wan"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn remove_target_already_gone_reports_nothing() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{},"remove":["network.old"]}"#,
+            "network.wan=interface",
+        );
+        assert!(report.contains("0 to remove"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn raw_uci_only_config_does_not_report_its_named_sections() {
+        // Deploy never discovers a config absent from `settings`, so its sections
+        // survive; only the raw line's own key is a change.
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci set network.lan.proto='x'"]}"#,
+            "network.lan=interface\nnetwork.lan.proto='y'",
+        );
+        assert!(!report.contains("- network.lan=interface"), "{report}");
+        assert!(report.contains("+ network.lan.proto=x"), "{report}");
+    }
+
+    #[test]
+    fn undeclared_named_section_is_not_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}}}"#,
+            "network.lan=interface\nnetwork.lan.proto='static'\nnetwork.wan=interface",
+        );
+        assert!(!report.contains("network.wan"), "{report}");
+        assert!(report.contains("2 unchanged"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn declared_list_type_reports_extra_anonymous_sections() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{"rule":[{"_type":"rule","target":"ACCEPT"}]}}}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'\nfirewall.@rule[1]=rule",
+        );
+        assert!(report.contains("- firewall.@rule[1]=rule"), "{report}");
+        assert!(!report.contains("- firewall.@rule[0]"), "{report}");
+    }
+
+    #[test]
     fn raw_uci_value_change_is_reported() {
         let report = run_with_uci(
             r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}},"rawUci":["uci set network.lan.proto='pppoe'"]}"#,
@@ -657,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_type_keeps_untouched_sections_out_of_the_report() {
+    fn undeclared_anonymous_type_is_left_alone() {
         let report = run_with_uci(
             r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci set firewall.@rule[0].dest='wan'"]}"#,
             "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'",
@@ -666,7 +750,7 @@ mod tests {
         assert!(!report.contains("- firewall.@rule[0]"), "{report}");
         assert!(!report.contains("@rule[0].target"), "{report}");
         assert!(
-            report.contains("2 key(s) of a rawUci-protected type were ignored"),
+            report.contains("2 key(s) deploy leaves untouched were ignored"),
             "{report}"
         );
     }

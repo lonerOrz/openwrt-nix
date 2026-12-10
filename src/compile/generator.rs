@@ -260,8 +260,15 @@ pub(crate) fn serialize_package_management(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::uci::render_wipe;
     use crate::config::models::{Section, SectionData};
     use serde_json::Value;
+
+    fn wipe(config: &str, ty: &str) -> String {
+        let mut out = String::new();
+        render_wipe(&mut out, config, ty);
+        out
+    }
 
     #[test]
     fn serialize_named_section() {
@@ -396,8 +403,8 @@ mod tests {
         let mut w = String::new();
         serialize_uci(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete firewall.@rule[0]; do :; done"));
-        assert!(w.contains("while uci -q delete firewall.@redirect[0]; do :; done"));
+        assert!(w.contains(wipe("firewall", "rule").as_str()));
+        assert!(w.contains(wipe("firewall", "redirect").as_str()));
         assert!(w.contains("add firewall rule"));
         assert!(w.contains("add firewall redirect"));
         assert!(w.contains("set firewall.@rule[0]"));
@@ -579,7 +586,7 @@ mod tests {
         let mut w = String::new();
         serialize_uci(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete network.@interface[0]; do :; done"));
+        assert!(w.contains(wipe("network", "interface").as_str()));
         assert!(w.contains("add network interface"));
         assert!(w.contains("set network.@interface[0].proto='static'"));
     }
@@ -801,7 +808,7 @@ mod tests {
         let mut w = String::new();
         serialize_uci(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete dropbear.@dropbear[0]; do :; done"));
+        assert!(w.contains(wipe("dropbear", "dropbear").as_str()));
         let add_count = w.matches("add dropbear dropbear").count();
         assert_eq!(add_count, 1);
     }

@@ -281,6 +281,9 @@ pub(crate) fn resolve_secrets(
         for file in files.iter_mut() {
             if let FileContent::Text(text) = &mut file.content {
                 let interpolated = interpolate_secrets(text, secrets, strict)?;
+                if interpolated.as_ref() != text.as_str() {
+                    file.secret_bearing = true;
+                }
                 file.content = FileContent::Text(interpolated.into_owned());
             }
         }
@@ -452,6 +455,7 @@ mod tests {
             ssh_keys: vec![],
             secrets: None,
             raw_uci: None,
+            remove: None,
             files: None,
         }
     }
@@ -755,12 +759,20 @@ mod tests {
                 content: FileContent::Text("token=@api_token@".into()),
                 executable: false,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("api_token", "s3cr3t")]);
         let resolved = resolve_secrets(root, &secs, true).unwrap();
-        match &resolved.files.unwrap()[0].content {
+        let files = resolved.files.unwrap();
+        assert!(
+            files[0].secret_bearing,
+            "an interpolated body must default to 0600"
+        );
+        match &files[0].content {
             FileContent::Text(s) => assert_eq!(s, "token=s3cr3t"),
             other => panic!("expected Text, got {other:?}"),
         }
@@ -774,12 +786,20 @@ mod tests {
                 content: FileContent::Base64("QG5vdF9hX3NlY3JldEA=".into()),
                 executable: true,
                 checksum: None,
+                source: None,
+                mode: None,
+                secret_bearing: false,
             }]),
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("not_a_secret", "leaked")]);
         let resolved = resolve_secrets(root, &secs, true).unwrap();
-        match &resolved.files.unwrap()[0].content {
+        let files = resolved.files.unwrap();
+        assert!(
+            !files[0].secret_bearing,
+            "base64 bodies are never interpolated"
+        );
+        match &files[0].content {
             FileContent::Base64(b64) => assert_eq!(b64, "QG5vdF9hX3NlY3JldEA="),
             other => panic!("expected Base64, got {other:?}"),
         }

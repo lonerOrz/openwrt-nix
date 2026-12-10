@@ -1,21 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::compile::pipeline::compile_config;
 use crate::compile::secrets::SecretPolicy;
-use crate::compile::uci::render_wipe;
-use crate::config::models::{PkgBackend, Section};
-use crate::config::uci_key::{anonymous_section_type, is_named_section_key};
+use crate::config::models::PkgBackend;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
-use crate::target::desired::{desired, raw_uci_protected_types};
+use crate::target::desired::desired;
 use crate::target::diff::{
     SERVICE_SEPARATOR, build_discovery_command, parse_services, parse_uci_show,
 };
 use crate::utils::error::ConfigError;
-use indexmap::IndexMap;
 /// Removes the staging script and watchdog pid file on early return; RAII, dropped
 /// on every `return`.
 struct StagingCleanup<'a> {
@@ -214,80 +210,6 @@ fn get_local_deployer_key() -> Option<String> {
         .and_then(|s| s.lines().next().map(String::from))
 }
 
-fn orphan_delete_commands(
-    remote: &BTreeMap<String, String>,
-    desired: &IndexMap<String, IndexMap<String, Section>>,
-    raw_uci: &[String],
-) -> String {
-    let desired_named: HashSet<String> = desired
-        .iter()
-        .flat_map(|(config, sections)| {
-            sections
-                .iter()
-                .filter(|(_, section)| matches!(section, Section::Named(_)))
-                .map(move |(name, _)| format!("{config}.{name}"))
-        })
-        .collect();
-
-    let declared_anonymous: BTreeSet<(&str, &str)> = desired
-        .iter()
-        .flat_map(|(config, sections)| {
-            sections.values().flat_map(move |section| match section {
-                Section::List(items) => items
-                    .iter()
-                    .map(move |item| (config.as_str(), item.section_type.as_str()))
-                    .collect::<Vec<_>>(),
-                Section::Named(_) => Vec::new(),
-            })
-        })
-        .collect();
-
-    let protected = raw_uci_protected_types(raw_uci);
-    let stale_anonymous: BTreeSet<(String, String)> = remote
-        .keys()
-        .filter_map(|key| anonymous_section_type(key))
-        .filter(|pair| !declared_anonymous.contains(pair))
-        .filter(|pair| !protected.contains(pair))
-        .map(|(config, ty)| (config.to_string(), ty.to_string()))
-        .collect();
-
-    let mut out = String::new();
-    let mut touched: BTreeSet<String> = BTreeSet::new();
-
-    for key in remote.keys() {
-        if !is_named_section_key(key) {
-            continue;
-        }
-        if !desired_named.contains(key) {
-            let _ = writeln!(
-                out,
-                "if uci -q get {key} >/dev/null 2>&1; then uci -q delete {key}; fi"
-            );
-            if let Some((config, _)) = key.split_once('.') {
-                touched.insert(config.to_string());
-            }
-        }
-    }
-
-    for (config, ty) in &stale_anonymous {
-        render_wipe(&mut out, config, ty);
-        touched.insert(config.clone());
-    }
-
-    // A config with no settings never commits, so its orphan deletes would stay
-    // in the staging directory.
-    for config in &touched {
-        if desired
-            .get(config)
-            .is_none_or(|sections| sections.is_empty())
-        {
-            let _ = writeln!(out, "uci commit {config}");
-        }
-    }
-
-    out
-}
-
 pub fn run(
     json_path: &Path,
     target: &str,
@@ -324,7 +246,19 @@ pub fn run(
         Some(backend),
     )?;
 
-    let managed_configs: Vec<String> = compiled.resolved_root.settings.keys().cloned().collect();
+    // A `remove` target can name a config nothing else declares, and the
+    // up-to-date check needs to see whether its section is gone.
+    let mut managed_configs: BTreeSet<String> =
+        compiled.resolved_root.settings.keys().cloned().collect();
+    managed_configs.extend(
+        compiled
+            .resolved_root
+            .remove
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.split_once('.').map(|(config, _)| config.to_string())),
+    );
+    let managed_configs: Vec<String> = managed_configs.into_iter().collect();
     let managed_refs: Vec<&str> = managed_configs.iter().map(|s| s.as_str()).collect();
 
     let mut service_map = BTreeMap::new();
@@ -356,16 +290,17 @@ pub fn run(
             .unwrap_or_default(),
     )
     .map;
-    let orphan_cmds = orphan_delete_commands(
-        &remote_map,
-        &compiled.resolved_root.settings,
-        compiled
-            .resolved_root
-            .raw_uci
-            .as_deref()
-            .unwrap_or_default(),
-    );
-    let has_orphans = !orphan_cmds.is_empty();
+    // Deploy touches only what the config declares, so extra keys on the target
+    // are not a reason to deploy; a declared key that differs is.
+    let in_sync = desired_map
+        .iter()
+        .all(|(key, value)| remote_map.get(key) == Some(value));
+    let pending_remove = compiled
+        .resolved_root
+        .remove
+        .iter()
+        .flatten()
+        .any(|entry| remote_map.contains_key(entry));
 
     // The diff only covers UCI settings; any other resource forces a deploy
     // because no remote state is tracked for it.
@@ -378,12 +313,12 @@ pub fn run(
             || !compiled.secrets.is_empty()
     };
 
-    if !config.force && !has_orphans && remote_map == desired_map && !has_non_setting_changes {
+    if !config.force && in_sync && !pending_remove && !has_non_setting_changes {
         eprintln!("Configuration on {target} is already up-to-date. Skipping deployment.");
         return Ok(());
     }
 
-    let uci_commands = format!("{orphan_cmds}{}", compiled.uci_batch);
+    let uci_commands = compiled.uci_batch.clone();
 
     crate::target::file_transfer::transfer_packages(
         json_path,
@@ -408,11 +343,11 @@ pub fn run(
         },
     );
     // Arm before uploading: `cat > /tmp/deploy.sh` writes the file before `&& sh`
-    // can fail, so any later early return must clean it up.
+    // can fail. `umask 077` keeps its secret plaintext unreadable while it sits in /tmp.
     staging_cleanup.arm();
     let deploy_out = ssh.exec(
         target,
-        "cat > /tmp/deploy.sh && sh /tmp/deploy.sh",
+        "umask 077; rm -f /tmp/deploy.sh; cat > /tmp/deploy.sh && sh /tmp/deploy.sh",
         Some(remote_script.as_bytes()),
         config,
     )?;
@@ -455,191 +390,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn orphan_deletes_unmanaged_named_sections() {
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "lan".into(),
-            Section::Named(crate::config::models::SectionData {
-                section_type: "interface".into(),
-                options: IndexMap::new(),
-            }),
-        );
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), sections);
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.lan".into(), "interface".into());
-        remote.insert("network.guest".into(), "interface".into());
-        remote.insert("network.lan.proto".into(), "static".into());
-        remote.insert("network.@interface[0]".into(), "interface".into());
-
-        let cmds = orphan_delete_commands(&remote, &settings, &[]);
-        assert!(cmds.contains("uci -q delete network.guest"));
-        assert!(!cmds.contains("uci -q delete network.lan"));
-        assert!(cmds.contains("while uci -q delete network.@interface[0]; do :; done"));
-    }
-
-    #[test]
-    fn orphan_empty_when_all_declared() {
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "lan".into(),
-            Section::Named(crate::config::models::SectionData {
-                section_type: "interface".into(),
-                options: IndexMap::new(),
-            }),
-        );
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), sections);
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.lan".into(), "interface".into());
-        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
-    }
-
-    fn list_section(ty: &str) -> Section {
-        Section::List(vec![crate::config::models::SectionData {
-            section_type: ty.into(),
-            options: IndexMap::new(),
-        }])
-    }
-
-    #[test]
-    fn orphan_wipes_undeclared_anonymous_type() {
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), IndexMap::new());
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.@interface[0]".into(), "interface".into());
-        remote.insert("network.@interface[0].proto".into(), "static".into());
-
-        let cmds = orphan_delete_commands(&remote, &settings, &[]);
-        assert_eq!(
-            cmds.matches("while uci -q delete network.@interface[0]; do :; done")
-                .count(),
-            1,
-            "{cmds}"
-        );
-    }
-
-    #[test]
-    fn orphan_leaves_declared_anonymous_type_alone() {
-        let mut sections = IndexMap::new();
-        sections.insert("iface".into(), list_section("interface"));
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), sections);
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.@interface[0]".into(), "interface".into());
-        remote.insert("network.@interface[0].proto".into(), "static".into());
-
-        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
-    }
-
-    #[test]
-    fn orphan_wipes_sorted_and_deduped() {
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), IndexMap::new());
-        settings.insert("firewall".into(), IndexMap::new());
-
-        let mut remote = BTreeMap::new();
-        for key in [
-            "network.@interface[1]",
-            "network.@interface[1].proto",
-            "network.@interface[0]",
-            "firewall.@zone[0]",
-            "firewall.@zone[0].name",
-            "firewall.@rule[0]",
-        ] {
-            remote.insert(key.into(), "x".into());
-        }
-
-        let cmds = orphan_delete_commands(&remote, &settings, &[]);
-        let wipes: Vec<&str> = cmds
-            .lines()
-            .filter(|line| line.starts_with("while "))
-            .collect();
-        assert_eq!(
-            wipes,
-            vec![
-                "while uci -q delete firewall.@rule[0]; do :; done",
-                "while uci -q delete firewall.@zone[0]; do :; done",
-                "while uci -q delete network.@interface[0]; do :; done",
-            ],
-            "{cmds}"
-        );
-    }
-
-    #[test]
-    fn orphan_commits_bodyless_config() {
-        let settings = IndexMap::new();
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.@interface[0]".into(), "interface".into());
-
-        let cmds = orphan_delete_commands(&remote, &settings, &[]);
-        assert!(cmds.contains("uci commit network"), "{cmds}");
-        assert!(
-            cmds.find("while ").unwrap() < cmds.find("uci commit network").unwrap(),
-            "{cmds}"
-        );
-    }
-
-    #[test]
-    fn orphan_does_not_commit_config_with_body() {
-        let mut sections = IndexMap::new();
-        sections.insert("iface".into(), list_section("interface"));
-        let mut settings = IndexMap::new();
-        settings.insert("network".into(), sections);
-
-        let mut remote = BTreeMap::new();
-        remote.insert("network.@interface[0]".into(), "interface".into());
-
-        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
-    }
-
-    #[test]
-    fn orphan_spares_type_referenced_by_raw_uci_path() {
-        let mut settings = IndexMap::new();
-        settings.insert("firewall".into(), IndexMap::new());
-
-        let mut remote = BTreeMap::new();
-        remote.insert("firewall.@rule[0]".into(), "rule".into());
-        remote.insert("firewall.@rule[0].target".into(), "ACCEPT".into());
-        remote.insert("firewall.@zone[0]".into(), "zone".into());
-
-        let raw = vec!["uci set firewall.@rule[0].dest='wan'".to_string()];
-        let cmds = orphan_delete_commands(&remote, &settings, &raw);
-        assert!(!cmds.contains("@rule"), "{cmds}");
-        assert!(cmds.contains("while uci -q delete firewall.@zone[0]; do :; done"));
-    }
-
-    #[test]
-    fn orphan_spares_type_created_by_raw_uci_add() {
-        let mut settings = IndexMap::new();
-        settings.insert("firewall".into(), IndexMap::new());
-
-        let mut remote = BTreeMap::new();
-        remote.insert("firewall.@redirect[0]".into(), "redirect".into());
-
-        let raw = vec!["uci add firewall redirect".to_string()];
-        assert!(orphan_delete_commands(&remote, &settings, &raw).is_empty());
-    }
-
-    #[test]
-    fn raw_uci_protected_types_ignores_unrelated_tokens() {
-        let raw = vec![
-            "uci set network.lan.proto='static'".to_string(),
-            "uci commit network".to_string(),
-        ];
-        assert!(raw_uci_protected_types(&raw).is_empty());
-        assert_eq!(
-            raw_uci_protected_types(&["uci set system.@system[0].hostname=x".to_string()]),
-            BTreeSet::from([("system", "system")])
-        );
-    }
 
     struct FakeSsh {
         calls: std::cell::RefCell<Vec<(String, Option<Vec<u8>>)>>,
@@ -701,7 +451,10 @@ mod tests {
         let calls = ssh.calls.borrow();
         assert_eq!(calls.len(), 3);
         let (deploy_cmd, deploy_stdin) = &calls[1];
-        assert_eq!(deploy_cmd, "cat > /tmp/deploy.sh && sh /tmp/deploy.sh");
+        assert_eq!(
+            deploy_cmd,
+            "umask 077; rm -f /tmp/deploy.sh; cat > /tmp/deploy.sh && sh /tmp/deploy.sh"
+        );
         let script = String::from_utf8_lossy(deploy_stdin.as_ref().unwrap());
         assert!(script.contains("set network.lan.proto='static'"));
         assert!(calls[2].0.contains("kill $(cat /tmp/.uci-watchdog-pid)"));
@@ -753,10 +506,10 @@ mod tests {
         assert!(script.contains("cat > '/etc/rc.local.tmp'"));
         assert!(script.contains("#!/bin/sh"));
         assert!(script.contains("echo hello"));
-        assert!(script.contains("chmod 755 '/etc/rc.local.tmp'"));
+        assert!(script.contains("chmod 0755 '/etc/rc.local.tmp'"));
         assert!(script.contains("mv -f '/etc/rc.local.tmp' '/etc/rc.local'"));
         assert!(script.contains("cat > '/etc/custom/config.txt.tmp'"));
-        assert!(script.contains("chmod 644 '/etc/custom/config.txt.tmp'"));
+        assert!(script.contains("chmod 0644 '/etc/custom/config.txt.tmp'"));
         assert!(script.contains("mv -f '/etc/custom/config.txt.tmp' '/etc/custom/config.txt'"));
     }
 
@@ -799,7 +552,7 @@ mod tests {
         let script = String::from_utf8_lossy(calls[0].1.as_ref().unwrap());
 
         assert!(script.contains("echo 'aGVsbG8=' | base64 -d > '/usr/bin/blob.tmp'"));
-        assert!(script.contains("chmod 755 '/usr/bin/blob.tmp'"));
+        assert!(script.contains("chmod 0755 '/usr/bin/blob.tmp'"));
         assert!(script.contains("sha256sum '/usr/bin/blob.tmp'"));
         assert!(
             script.contains("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
@@ -837,6 +590,115 @@ mod tests {
             ssh.calls.borrow().len(),
             0,
             "empty config must be a no-op skip"
+        );
+    }
+
+    /// Answers discovery with a canned `uci show` so the target state is known.
+    struct ShowSsh {
+        uci_show: String,
+        calls: std::cell::RefCell<Vec<(String, Option<Vec<u8>>)>>,
+    }
+
+    impl SshExec for ShowSsh {
+        fn exec(
+            &self,
+            _target: &str,
+            cmd: &str,
+            stdin_data: Option<&[u8]>,
+            _config: &DeployConfig,
+        ) -> Result<String, ConfigError> {
+            self.calls
+                .borrow_mut()
+                .push((cmd.to_string(), stdin_data.map(|d| d.to_vec())));
+            if cmd.contains("command -v apk") {
+                return Ok("opkg\n".to_string());
+            }
+            if cmd.contains("uci -q show") {
+                return Ok(format!("{}\n{}", self.uci_show, SERVICE_SEPARATOR));
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn deploy_config(force: bool) -> DeployConfig {
+        DeployConfig {
+            port: 22,
+            identity_file: None,
+            force,
+            no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
+            watchdog_timeout: 60,
+            verbose: false,
+        }
+    }
+
+    fn network_json() -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(
+            br#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "network": { "lan": { "_type": "interface", "proto": "static" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        f
+    }
+
+    #[test]
+    fn deploy_never_deletes_undeclared_sections() {
+        let f = network_json();
+        let ssh = ShowSsh {
+            uci_show: "network.lan=interface\nnetwork.lan.proto='static'\nnetwork.wan=interface"
+                .to_string(),
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+
+        run(f.path(), "root@127.0.0.1", &deploy_config(true), None, &ssh).unwrap();
+
+        let calls = ssh.calls.borrow();
+        let script = calls
+            .iter()
+            .find_map(|(cmd, stdin)| {
+                cmd.contains("sh /tmp/deploy.sh")
+                    .then(|| String::from_utf8_lossy(stdin.as_ref().unwrap()).into_owned())
+            })
+            .expect("deploy script");
+        assert!(
+            !script.contains("network.wan"),
+            "an undeclared section must not be touched:\n{script}"
+        );
+        assert!(
+            !script.contains("while uci -q delete"),
+            "no orphan wipe may be emitted:\n{script}"
+        );
+    }
+
+    #[test]
+    fn deploy_skips_when_only_undeclared_sections_remain() {
+        let f = network_json();
+        let ssh = ShowSsh {
+            uci_show: "network.lan=interface\nnetwork.lan.proto='static'\nnetwork.wan=interface"
+                .to_string(),
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+
+        run(
+            f.path(),
+            "root@127.0.0.1",
+            &deploy_config(false),
+            None,
+            &ssh,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ssh.calls.borrow().len(),
+            1,
+            "a matching declared state must skip even with extra target sections"
         );
     }
 

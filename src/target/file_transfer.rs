@@ -35,10 +35,12 @@ pub fn render_file_block(files: &[File]) -> String {
 
         // Minimal rootfs images may lack base64: text goes through a POSIX
         // heredoc, and only explicit base64 payloads are decoded.
+        // `umask 177` in a subshell creates the staging file 0600, so a secret
+        // body is never briefly readable; the chmod below widens it afterwards.
         match &file.content {
             FileContent::Text(text) => {
                 script.push_str(&format!(
-                    "{indent}cat > {} <<'NUCI_FILE_{i}_EOF'\n",
+                    "{indent}( umask 177; cat > {} ) <<'NUCI_FILE_{i}_EOF'\n",
                     tmp_quoted
                 ));
                 script.push_str(indent);
@@ -50,7 +52,7 @@ pub fn render_file_block(files: &[File]) -> String {
             }
             FileContent::Base64(b64) => {
                 script.push_str(&format!(
-                    "{indent}echo '{}' | base64 -d > {}\n",
+                    "{indent}( umask 177; echo '{}' | base64 -d > {} )\n",
                     b64, tmp_quoted
                 ));
             }
@@ -63,11 +65,11 @@ pub fn render_file_block(files: &[File]) -> String {
             ));
         }
 
-        if file.executable {
-            script.push_str(&format!("{indent}chmod 755 {}\n", tmp_quoted));
-        } else {
-            script.push_str(&format!("{indent}chmod 644 {}\n", tmp_quoted));
-        }
+        script.push_str(&format!(
+            "{indent}chmod {:04o} {}\n",
+            file.mode_bits(),
+            tmp_quoted
+        ));
         script.push_str(&format!("{indent}mv -f {} {}\n", tmp_quoted, dest_quoted));
 
         if file.checksum.is_some() {
@@ -148,7 +150,45 @@ mod tests {
             content: FileContent::Text(content.to_string()),
             executable: false,
             checksum: None,
+            source: None,
+            mode: None,
+            secret_bearing: false,
         }
+    }
+
+    #[test]
+    fn secret_body_defaults_to_0600_behind_a_private_umask() {
+        let mut f = file("/etc/tinc/rsa_key.priv", "PRIVATE");
+        f.secret_bearing = true;
+        let script = render_file_block(&[f]);
+        assert!(
+            script.contains("( umask 177; cat > '/etc/tinc/rsa_key.priv.tmp' )"),
+            "{script}"
+        );
+        assert!(
+            script.contains("chmod 0600 '/etc/tinc/rsa_key.priv.tmp'"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn explicit_mode_overrides_the_default() {
+        let mut f = file("/etc/x", "y");
+        f.mode = Some("0640".into());
+        f.secret_bearing = true;
+        let script = render_file_block(&[f]);
+        assert!(script.contains("chmod 0640 '/etc/x.tmp'"), "{script}");
+    }
+
+    #[test]
+    fn executable_without_a_mode_is_0755() {
+        let mut f = file("/etc/rc.local", "#!/bin/sh\n");
+        f.executable = true;
+        let script = render_file_block(&[f]);
+        assert!(
+            script.contains("chmod 0755 '/etc/rc.local.tmp'"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -160,7 +200,7 @@ mod tests {
             "got: {script}"
         );
         assert!(
-            script.contains("cat > '/etc/foo'\\''bar/baz.tmp' <<'NUCI_FILE_0_EOF'"),
+            script.contains("( umask 177; cat > '/etc/foo'\\''bar/baz.tmp' ) <<'NUCI_FILE_0_EOF'"),
             "got: {script}"
         );
         assert!(

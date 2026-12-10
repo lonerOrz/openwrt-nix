@@ -81,6 +81,11 @@
       type = lib.types.listOf lib.types.str;
       description = "Each line must start with 'uci ' (injection guard).";
     };
+    remove = lib.mkOption {
+      default = [ ];
+      type = lib.types.listOf lib.types.str;
+      description = "Named sections to delete as 'config.section'; guarded, so a second deploy is a no-op.";
+    };
     files = lib.mkOption {
       default = [ ];
       type = lib.types.listOf (
@@ -98,7 +103,12 @@
             base64 = lib.mkOption {
               default = null;
               type = lib.types.nullOr lib.types.str;
-              description = "Binary body; mutually exclusive with content.";
+              description = "Binary body; mutually exclusive with content and source.";
+            };
+            source = lib.mkOption {
+              default = null;
+              type = lib.types.nullOr lib.types.path;
+              description = "File to read the body from. Binary content is base64-encoded; mutually exclusive with content and base64.";
             };
             checksum = lib.mkOption {
               default = null;
@@ -108,7 +118,12 @@
             executable = lib.mkOption {
               default = false;
               type = lib.types.bool;
-              description = "Sets 0755 instead of 0644.";
+              description = "Sets 0755 instead of 0644 when mode is unset.";
+            };
+            mode = lib.mkOption {
+              default = null;
+              type = lib.types.nullOr lib.types.str;
+              description = "Octal permissions, e.g. \"0600\". Defaults to 0600 for a body interpolation filled with a secret, 0755 when executable, else 0644.";
             };
           };
         }
@@ -116,9 +131,12 @@
       apply =
         files:
         lib.throwIfNot (lib.all (
-          f: f.content == null || f.base64 == null
-        ) files) "uci.files entries cannot set both 'content' and 'base64'" files;
-      description = "content and base64 are mutually exclusive.";
+          f:
+          (if f.content != null then 1 else 0)
+          + (if f.base64 != null then 1 else 0)
+          + (if f.source != null then 1 else 0) <= 1
+        ) files) "uci.files entries may set only one of 'content', 'base64', or 'source'" files;
+      description = "content, base64, and source are mutually exclusive.";
     };
   };
 }

@@ -105,9 +105,8 @@ pub enum UciCommand {
     },
 }
 
-/// Wipes every section of a type, named ones included, before it is rebuilt.
-///
-/// Emitted only for types that declare an anonymous list.
+/// Wipes the anonymous sections of a declared list type before rebuilding it;
+/// named sections of that type stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UciWipe {
     pub config: String,
@@ -249,9 +248,11 @@ fn render_set_line(out: &mut String, path: &str, value: &UciValue) {
 /// `@type[0]` re-indexes after each delete, so the loop drains every section of
 /// the type, named ones included.
 pub(crate) fn render_wipe(out: &mut String, config: &str, section_type: &str) {
+    // `@type[N]` counts named sections too, so `delete @type[0]` in a loop takes
+    // a named one with it. Delete the anonymous refs last-first so indices hold.
     let _ = writeln!(
         out,
-        "while uci -q delete {config}.@{section_type}[0]; do :; done"
+        "for s in $(uci show {config} | sed -n 's/^{config}\\.\\(@{section_type}\\[[0-9]*\\]\\)=.*/\\1/p' | awk '{{a[NR]=$0}} END {{for (i=NR; i>0; i--) print a[i]}}'); do uci -q delete \"{config}.$s\"; done"
     );
 }
 
@@ -331,6 +332,22 @@ mod tests {
     use super::*;
     use crate::config::models::SectionData;
     use indexmap::IndexMap;
+
+    fn wipe(config: &str, ty: &str) -> String {
+        let mut out = String::new();
+        render_wipe(&mut out, config, ty);
+        out
+    }
+
+    #[test]
+    fn wipe_deletes_only_anonymous_sections() {
+        let line = wipe("firewall", "rule");
+        assert_eq!(
+            line,
+            "for s in $(uci show firewall | sed -n 's/^firewall\\.\\(@rule\\[[0-9]*\\]\\)=.*/\\1/p' | awk '{a[NR]=$0} END {for (i=NR; i>0; i--) print a[i]}'); do uci -q delete \"firewall.$s\"; done\n"
+        );
+        assert!(!line.contains("while uci -q delete"), "{line}");
+    }
 
     fn named(
         config: &str,
@@ -491,8 +508,8 @@ mod tests {
         assert!(out.contains("set firewall.@rule[0].target='ACCEPT'"));
         assert!(out.contains("set firewall.@redirect[0].dest='lan'"));
         assert!(out.contains("set firewall.@rule[1].target='DROP'"));
-        assert!(out.contains("while uci -q delete firewall.@rule[0]; do :; done"));
-        assert!(out.contains("while uci -q delete firewall.@redirect[0]; do :; done"));
+        assert!(out.contains(wipe("firewall", "rule").as_str()));
+        assert!(out.contains(wipe("firewall", "redirect").as_str()));
         assert!(out.contains("uci commit firewall"));
     }
     #[test]
@@ -527,10 +544,8 @@ mod tests {
         let mut out = String::new();
         compile_and_render(&mut out, &configs).unwrap();
 
-        let expected = "\
-while uci -q delete firewall.@rule[0]; do :; done
-while uci -q delete firewall.@redirect[0]; do :; done
-touch /etc/config/firewall
+        let expected = format!(
+            "{}{}touch /etc/config/firewall
 uci add firewall rule
 uci set firewall.@rule[0].target='ACCEPT'
 uci add firewall redirect
@@ -538,7 +553,10 @@ uci set firewall.@redirect[0].dest='lan'
 uci add firewall rule
 uci set firewall.@rule[1].target='DROP'
 uci commit firewall
-";
+",
+            wipe("firewall", "rule"),
+            wipe("firewall", "redirect")
+        );
         assert_eq!(out, expected, "byte-exact mismatch:\n{out}");
     }
 
@@ -610,8 +628,7 @@ uci commit network
         compile_and_render(&mut out, &configs).unwrap();
 
         assert_eq!(
-            out.matches("while uci -q delete firewall.@zone[0]; do :; done")
-                .count(),
+            out.matches(wipe("firewall", "zone").as_str()).count(),
             1,
             "one wipe per type:\n{out}"
         );

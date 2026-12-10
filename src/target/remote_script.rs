@@ -141,7 +141,8 @@ pub struct RenderInput<'a> {
     pub root: &'a Root,
     pub secrets: &'a SecretMap,
     pub uci_commands: String,
-    /// Rendered AFTER the UCI sentinel so the watchdog cannot fire mid-install.
+    /// Rendered before `files` and UCI so package defaults cannot overwrite them,
+    /// and before the watchdog is armed so a slow install cannot trip it.
     pub package_commands: String,
     pub deployer_key: Option<String>,
     pub managed_configs: Vec<String>,
@@ -190,6 +191,11 @@ pub fn build_remote_script(input: &RenderInput) -> String {
         push_guarded(&mut script, *verbose, &render_root_password(pwd));
     }
 
+    if !package_commands.is_empty() {
+        stage(&mut script, "packages");
+        push_guarded(&mut script, *verbose, package_commands);
+    }
+
     if let Some(files) = &root.files {
         stage(&mut script, "files");
         push_guarded(
@@ -208,13 +214,7 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     script.push_str(&arm_watchdog(&reload_cmds, *watchdog_timeout));
     push_guarded(&mut script, *verbose, uci_commands);
     // UCI apply completed. Mark it so the watchdog won't revert a good config.
-    // Package installs run after this point, outside watchdog protection.
     script.push_str("touch /tmp/.nuci-deploy-ok\n");
-
-    if !package_commands.is_empty() {
-        stage(&mut script, "packages");
-        push_guarded(&mut script, *verbose, package_commands);
-    }
 
     stage(&mut script, "reload");
     // Only reached after every prior stage succeeded, so a failed apply never
@@ -394,6 +394,27 @@ mod tests {
         assert!(pos("[nuci] stage: uci") < pos("[nuci] stage: reload"));
     }
 
+    #[test]
+    fn packages_run_before_files_and_uci() {
+        let (root, secrets) = root_with_secret();
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: "uci set system.cfg01=system\n".to_string(),
+            package_commands: "opkg install foo\n".to_string(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: std::collections::BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: true,
+        });
+        let pos = |s: &str| script.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+        assert!(pos("[nuci] stage: ssh-keys") < pos("[nuci] stage: packages"));
+        assert!(pos("opkg install foo") < pos("[nuci] stage: files"));
+        assert!(pos("opkg install foo") < pos("[nuci] stage: uci"));
+        assert!(pos("opkg install foo") < pos("touch /tmp/.nuci-deploy-ok"));
+    }
+
     fn root_with_secret() -> (crate::config::models::Root, SecretMap) {
         let json = r#"{
             "packageManager": "opkg",
@@ -426,7 +447,7 @@ mod tests {
         });
         let pos = |s: &str| script.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
 
-        let stages = ["ssh-keys", "root-password", "files", "uci", "packages"];
+        let stages = ["ssh-keys", "root-password", "packages", "files", "uci"];
         let banners: Vec<usize> = stages
             .iter()
             .map(|s| pos(&format!("[nuci] stage: {s}")))

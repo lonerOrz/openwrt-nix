@@ -14,11 +14,6 @@ pub(crate) fn anonymous_option_key(config: &str, ty: &str, idx: usize, opt: &str
     format!("{config}.@{ty}[{idx}].{opt}")
 }
 
-/// Whether a `uci show` key refers to a named section root (`config.name`).
-pub(crate) fn is_named_section_key(key: &str) -> bool {
-    !key.contains('@') && !key.contains('[') && key.matches('.').count() == 1
-}
-
 /// Splits an anonymous `uci show` key into `(config, type)`; accepts
 /// `config.@type[N]` and `config.@type[N].opt`, and rejects named keys.
 pub(crate) fn anonymous_section_type(key: &str) -> Option<(&str, &str)> {
@@ -59,16 +54,6 @@ mod tests {
             anonymous_option_key("system", "system", 0, "hostname"),
             "system.@system[0].hostname"
         );
-    }
-
-    #[test]
-    fn classifies_named_vs_anonymous() {
-        assert!(is_named_section_key("network.lan"));
-        assert!(is_named_section_key("wireless.default_radio0"));
-        assert!(!is_named_section_key("system.@system[0]"));
-        assert!(!is_named_section_key("config.@type[2]"));
-        assert!(!is_named_section_key("network.lan.proto"));
-        assert!(!is_named_section_key("network.lan.foo"));
     }
 
     #[test]

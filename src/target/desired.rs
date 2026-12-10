@@ -7,7 +7,6 @@ use crate::config::models::Section;
 use crate::config::uci_key::{
     anonymous_option_key, anonymous_section_key, named_option_key, named_section_key,
 };
-use crate::config::validation::is_valid_uci_type;
 use indexmap::IndexMap;
 
 /// \u{1f} (Unit Separator) cannot occur in a UCI value, so it delimits list
@@ -135,54 +134,21 @@ fn render(plan: &Plan) -> BTreeMap<String, String> {
     map
 }
 
-/// Anonymous `(config, type)` pairs a `rawUci` line may create or address; the
-/// orphan wipe runs before raw lines, so a type they still reference must survive
-/// or `uci set firewall.@rule[0].x=y` fails.
-pub(crate) fn raw_uci_protected_types(raw: &[String]) -> BTreeSet<(&str, &str)> {
-    let mut out = BTreeSet::new();
-    for line in raw {
-        for token in line.split_whitespace() {
-            if let Some((config, rest)) = token.split_once(".@") {
-                let ty = rest.split('[').next().unwrap_or("");
-                if is_valid_uci_type(config) && is_valid_uci_type(ty) {
-                    out.insert((config, ty));
-                }
-            }
-        }
-        // `uci add <config> <type>` names the type without an `@` path.
-        if let Some(rest) = line.trim().strip_prefix("uci add ") {
-            let mut parts = rest.split_whitespace();
-            if let (Some(config), Some(ty)) = (parts.next(), parts.next()) {
-                out.insert((config, ty));
-            }
-        }
-    }
-    out
-}
-
-/// `config.@type` keys whose sections survive deploy untouched: `rawUci`
-/// protects the type, and no settings list declares it, so no wipe runs.
-pub(crate) fn protected_undeclared_types(
+/// `config.@type` keys whose anonymous sections deploy replaces wholesale.
+pub(crate) fn declared_list_types(
     settings: &IndexMap<String, IndexMap<String, Section>>,
-    raw_uci: &[String],
 ) -> BTreeSet<String> {
-    let declared: BTreeSet<(&str, &str)> = settings
+    settings
         .iter()
         .flat_map(|(config, sections)| {
             sections.values().flat_map(move |section| match section {
                 Section::List(items) => items
                     .iter()
-                    .map(move |item| (config.as_str(), item.section_type.as_str()))
+                    .map(move |item| format!("{config}.@{}", item.section_type))
                     .collect::<Vec<_>>(),
                 Section::Named(_) => Vec::new(),
             })
         })
-        .collect();
-
-    raw_uci_protected_types(raw_uci)
-        .into_iter()
-        .filter(|pair| !declared.contains(pair))
-        .map(|(config, ty)| format!("{config}.@{ty}"))
         .collect()
 }
 
@@ -663,15 +629,14 @@ mod tests {
     }
 
     #[test]
-    fn protected_types_exclude_declared_ones() {
-        let settings = one("firewall", vec![("rule", anon("rule", &[]))]);
-        let raw = vec![
-            "uci set firewall.@zone[0].name='x'".to_string(),
-            "uci set firewall.@rule[0].x='y'".to_string(),
-        ];
-        let protected = protected_undeclared_types(&settings, &raw);
-        assert!(protected.contains("firewall.@zone"));
-        assert!(!protected.contains("firewall.@rule"));
+    fn declared_list_types_covers_only_list_sections() {
+        let settings = one(
+            "firewall",
+            vec![("docker", named("zone", &[])), ("rule", anon("rule", &[]))],
+        );
+        let wiped = declared_list_types(&settings);
+        assert!(wiped.contains("firewall.@rule"));
+        assert!(!wiped.contains("firewall.@zone"));
     }
 
     #[test]
