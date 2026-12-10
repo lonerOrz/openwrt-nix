@@ -7,7 +7,7 @@ use crate::compile::secrets::{
 };
 use crate::config::models::{FileContent, FileOp, FileSpec, PkgBackend, Root};
 use crate::config::validation::{validate_files, validate_root};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use crate::utils::helpers::base64_encode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,15 +16,24 @@ pub struct CompiledConfig {
     /// UCI operations (typed sections, removals, rawUci) only.
     pub plan: Plan,
     pub package_commands: String,
-    /// Rendered from `masked_root`, so it is safe to display.
     pub masked_package_commands: String,
     /// Resolved file writes, in deploy order.
     pub files: Vec<FileOp>,
     pub resolved_root: Root,
-    /// `resolved_root` with every secret value replaced by `<secret:name>`; safe to display.
-    pub masked_root: Root,
+    pub masked_plan: Plan,
     /// Decrypted secrets; read one value via `secrets.get(name)`.
     pub secrets: SecretMap,
+}
+
+impl CompiledConfig {
+    /// The plan and package commands to show: plaintext when `show_secrets`, masked otherwise.
+    pub fn display(&self, show_secrets: bool) -> (String, &str) {
+        if show_secrets {
+            (self.plan.render(), &self.package_commands)
+        } else {
+            (self.masked_plan.render(), &self.masked_package_commands)
+        }
+    }
 }
 
 impl std::fmt::Debug for CompiledConfig {
@@ -46,8 +55,8 @@ pub struct PackageHint {
     pub needs_pm: bool,
 }
 
-pub fn read_package_manager_hint(json_path: &Path) -> Result<PackageHint, ConfigError> {
-    let file = std::fs::File::open(json_path).map_err(|e| ConfigError::io(json_path, e))?;
+pub fn read_package_manager_hint(json_path: &Path) -> Result<PackageHint, NuciError> {
+    let file = std::fs::File::open(json_path).map_err(|e| NuciError::io(json_path, e))?;
     let root: crate::config::models::Root = serde_json::from_reader(std::io::BufReader::new(file))?;
     // Nix modules always emit both lists, empty by default; `is_some()` would
     // trigger a needless runtime capability probe for them.
@@ -64,8 +73,8 @@ pub fn compile_config(
     secrets_dir: Option<&Path>,
     policy: SecretPolicy,
     backend: Option<PkgBackend>,
-) -> Result<CompiledConfig, ConfigError> {
-    let file = std::fs::File::open(json_path).map_err(|e| ConfigError::io(json_path, e))?;
+) -> Result<CompiledConfig, NuciError> {
+    let file = std::fs::File::open(json_path).map_err(|e| NuciError::io(json_path, e))?;
     let mut root: Root = serde_json::from_reader(std::io::BufReader::new(file))?;
     let specs = root.files.take().unwrap_or_default();
     validate_files(&specs)?;
@@ -80,10 +89,10 @@ pub fn compile_config(
     };
 
     if let Some(dir) = secrets_dir {
-        let dir_secrets =
-            load_secrets_dir(dir.to_str().ok_or_else(|| {
-                ConfigError::Validation("Invalid secrets directory path".into())
-            })?)?;
+        let dir_secrets = load_secrets_dir(
+            dir.to_str()
+                .ok_or_else(|| NuciError::Validation("Invalid secrets directory path".into()))?,
+        )?;
         merge_secrets(&mut secrets, dir_secrets)?;
     }
 
@@ -99,7 +108,7 @@ pub fn compile_config(
     if let Some(pwd) = secrets.get(password_key)
         && pwd.contains(['\n', '\r'])
     {
-        return Err(ConfigError::Validation(format!(
+        return Err(NuciError::Validation(format!(
             "root password secret '{password_key}' must be a single line"
         )));
     }
@@ -140,13 +149,15 @@ pub fn compile_config(
         masked_root.packages.as_deref(),
     )?;
 
+    let masked_plan = Plan::build(&masked_root)?;
+
     Ok(CompiledConfig {
         plan: Plan::build(&resolved_root)?,
         files,
         package_commands,
         masked_package_commands,
         resolved_root,
-        masked_root,
+        masked_plan,
         secrets,
     })
 }
@@ -154,10 +165,7 @@ pub fn compile_config(
 /// Replace each `source` with the file's bytes, so validation and rendering see
 /// a plain `content`. A relative path resolves against the JSON's directory.
 /// A directory `source` expands into one entry per file plus a wipe marker.
-fn resolve_file_sources(
-    specs: Vec<FileSpec>,
-    json_path: &Path,
-) -> Result<Vec<FileOp>, ConfigError> {
+fn resolve_file_sources(specs: Vec<FileSpec>, json_path: &Path) -> Result<Vec<FileOp>, NuciError> {
     let base = json_path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = Vec::with_capacity(specs.len());
     for (i, mut spec) in specs.into_iter().enumerate() {
@@ -171,7 +179,7 @@ fn resolve_file_sources(
             FileContent::Base64(data) => !data.is_empty(),
         };
         if occupied {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "files[{i}] sets `source` together with `content` or `base64`"
             )));
         }
@@ -231,17 +239,17 @@ const PROTECTED_REPLACE: &[&str] = &[
 
 /// A directory `source` replaces `path` with `rm -rf`, so the target is checked
 /// against the paths a config must never wipe.
-fn expand_dir(index: usize, spec: &FileSpec, dir: &Path) -> Result<Vec<FileOp>, ConfigError> {
+fn expand_dir(index: usize, spec: &FileSpec, dir: &Path) -> Result<Vec<FileOp>, NuciError> {
     let trimmed = spec.path.trim_end_matches('/');
     if trimmed.is_empty() || PROTECTED_REPLACE.contains(&trimmed) {
-        return Err(ConfigError::Validation(format!(
+        return Err(NuciError::Validation(format!(
             "files[{index}].source is a directory, so `path` is replaced wholesale; \
              '{}' is not an allowed target",
             spec.path
         )));
     }
     if spec.checksum.is_some() {
-        return Err(ConfigError::Validation(format!(
+        return Err(NuciError::Validation(format!(
             "files[{index}] sets `checksum` on a directory `source`"
         )));
     }
@@ -301,8 +309,8 @@ fn content_of(bytes: Vec<u8>) -> FileContent {
     }
 }
 
-fn read_error(index: usize, path: &Path, err: std::io::Error) -> ConfigError {
-    ConfigError::Validation(format!(
+fn read_error(index: usize, path: &Path, err: std::io::Error) -> NuciError {
+    NuciError::Validation(format!(
         "files[{index}].source '{}' cannot be read: {err}",
         path.display()
     ))
@@ -310,28 +318,17 @@ fn read_error(index: usize, path: &Path, err: std::io::Error) -> ConfigError {
 
 /// Reject a `rawUci` line whose `uci set`/`uci add` names a config that would
 /// produce an unusable `/etc/config/<name>` path.
-fn validate_raw_uci_config_names(raw: Option<&[String]>) -> Result<(), ConfigError> {
+fn validate_raw_uci_config_names(raw: Option<&[String]>) -> Result<(), NuciError> {
     for line in raw.unwrap_or_default() {
         if let Some(cfg) = raw_uci_config_name(line)
             && !crate::config::validation::is_valid_config_name(cfg)
         {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "rawUci references an invalid UCI config name '{cfg}'"
             )));
         }
     }
     Ok(())
-}
-
-/// Render `root` as a UCI plan; the output is plaintext unless `root` is a masked twin.
-///
-/// # Panics
-/// If an option value is not representable as UCI. `validate_root` rejects those
-/// before a root is resolved, so only an unvalidated root can reach it.
-pub fn render_uci_plan(root: &Root) -> String {
-    Plan::build(root)
-        .expect("validated root must serialize")
-        .render()
 }
 
 #[cfg(test)]
@@ -928,7 +925,7 @@ mod tests {
         );
         assert_eq!(out.secrets.get("wifi_pass"), Some("hunter2"));
 
-        let masked_plan = render_uci_plan(&out.masked_root);
+        let masked_plan = out.masked_plan.render();
         assert!(
             masked_plan.contains("set wireless.radio0.key='<secret:wifi_pass>'"),
             "masked plan must not leak: {masked_plan}"
@@ -950,7 +947,7 @@ mod tests {
 
         let out = compile_config(json.path(), None, SecretPolicy::KeepPlaceholders, None).unwrap();
 
-        let plan = render_uci_plan(&out.masked_root);
+        let plan = out.masked_plan.render();
         assert!(
             plan.contains("set wireless.radio0.key='@wifi_pass@'"),
             "got: {plan}"

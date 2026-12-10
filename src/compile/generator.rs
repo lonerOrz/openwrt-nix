@@ -1,7 +1,7 @@
 use crate::config::models::{PackageSources, PkgBackend};
 use crate::config::package::{PackageAction, RemotePath};
 use crate::shell::{push_escaped_single_quotes, quote};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use crate::utils::helpers::extract_package_name;
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
@@ -119,7 +119,7 @@ impl PkgBackend {
 fn resolve_feeds(
     backend: PkgBackend,
     sources: &PackageSources,
-) -> Result<Option<Vec<String>>, ConfigError> {
+) -> Result<Option<Vec<String>>, NuciError> {
     match backend {
         PkgBackend::Opkg => {
             if sources
@@ -127,7 +127,7 @@ fn resolve_feeds(
                 .as_ref()
                 .is_some_and(|r| !r.is_empty())
             {
-                return Err(ConfigError::Validation(
+                return Err(NuciError::Validation(
                     "packageSources.apkRepositories is set but the target uses opkg; remove it \
                      (opkg targets use packageSources.opkgFeeds)"
                         .into(),
@@ -137,7 +137,7 @@ fn resolve_feeds(
         }
         PkgBackend::Apk => {
             if sources.opkg_feeds.as_ref().is_some_and(|f| !f.is_empty()) {
-                return Err(ConfigError::Validation(
+                return Err(NuciError::Validation(
                     "packageSources.opkgFeeds is set but the target uses apk; remove it (apk \
                      targets use packageSources.apkRepositories)"
                         .into(),
@@ -153,7 +153,7 @@ pub(crate) fn serialize_package_management(
     backend: PkgBackend,
     sources: Option<&PackageSources>,
     packages: Option<&[String]>,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     // Feeds must be on disk before install/remove: the apk/opkg images clear
     // their default distfeeds, so `apk add`/`opkg install` would find none.
     let mut wrote_feeds = false;
@@ -186,7 +186,7 @@ pub(crate) fn serialize_package_management(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| {
-                    ConfigError::Validation(format!(
+                    NuciError::Validation(format!(
                         "Invalid localPackages entry '{ipk_path_str}': not a file path"
                     ))
                 })?;

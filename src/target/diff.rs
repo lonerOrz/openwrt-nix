@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
+use crate::cmd::{self, pkg::STATE_SEPARATOR, svc::SERVICE_SEPARATOR};
 use crate::compile::pipeline::compile_config;
 use crate::config::models::PkgBackend;
 use crate::config::package::PackageAction;
@@ -9,66 +10,7 @@ use crate::config::uci_key::anonymous_section_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::deploy::{SshExec, secret_policy};
 use crate::target::desired::{Desired, LIST_SEP, declared_list_types, desired, raw_uci_configs};
-use crate::utils::error::ConfigError;
-
-pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
-pub(crate) const STATE_SEPARATOR: &str = "===NUCI_STATE===";
-
-// OpenWrt/procd has no inverse mapping from config to owning service, so the
-// `config_load` grep heuristic is the only available fallback.
-pub(crate) fn build_discovery_command(managed: &[&str]) -> String {
-    format!(
-        "for c in {configs}; do uci -q show \"$c\" 2>/dev/null; done; \
-         echo '{sep}'; \
-         for c in {configs}; do \
-             if [ -x /etc/init.d/\"$c\" ]; then \
-                 echo \"$c:/etc/init.d/$c reload\"; \
-             elif [ \"$c\" = wireless ]; then \
-                 if [ -x /sbin/wifi ]; then echo \"wireless:/sbin/wifi reload\"; \
-                 elif [ -x /etc/init.d/network ]; then echo \"wireless:/etc/init.d/network restart\"; \
-                 else echo \"wireless:none\"; fi; \
-             else \
-                 m=$(grep -lE \"config_load .?$c.?\" /etc/init.d/* 2>/dev/null | head -n 1); \
-                 if [ -n \"$m\" ]; then echo \"$c:$m reload\"; \
-                 else echo \"$c:none\"; fi; \
-             fi; \
-         done",
-        configs = managed.join(" "),
-        sep = SERVICE_SEPARATOR,
-    )
-}
-
-pub(crate) fn build_state_command(
-    packages: &[String],
-    backend: PkgBackend,
-) -> Result<String, ConfigError> {
-    let quoted_probed: Vec<String> = packages
-        .iter()
-        .map(|p| PackageAction::parse(p).map(|a| a.quoted_name()))
-        .collect::<Result<_, _>>()?;
-
-    let mut cmd = String::new();
-    if !quoted_probed.is_empty() {
-        match backend {
-            PkgBackend::Opkg => {
-                cmd.push_str("for p in ");
-                cmd.push_str(&quoted_probed.join(" "));
-                cmd.push_str("; do opkg status \"$p\" 2>/dev/null | grep -q 'Status:.*installed' && echo \"$p:yes\" || echo \"$p:no\"; done; ");
-            }
-            PkgBackend::Apk => {
-                cmd.push_str("for p in ");
-                cmd.push_str(&quoted_probed.join(" "));
-                cmd.push_str("; do apk info -e \"$p\" >/dev/null 2>&1 && echo \"$p:yes\" || echo \"$p:no\"; done; ");
-            }
-        }
-    }
-    cmd.push_str(&format!(
-        "echo '{sep}'; cat /etc/dropbear/authorized_keys 2>/dev/null; \
-         echo '{sep}'; grep '^root:' /etc/shadow 2>/dev/null | cut -d: -f2",
-        sep = STATE_SEPARATOR
-    ));
-    Ok(cmd)
-}
+use crate::utils::error::NuciError;
 
 pub(crate) fn parse_package_state(output: &str) -> BTreeMap<String, bool> {
     let mut map = BTreeMap::new();
@@ -199,13 +141,28 @@ fn print_remote_block(
     }
 }
 
+struct Style {
+    on: bool,
+}
+
+impl Style {
+    fn paint(&self, code: &str, text: impl std::fmt::Display) -> String {
+        if self.on {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
 pub fn run(
     json_path: &Path,
     target: &str,
     config: &crate::target::deploy::DeployConfig,
     secrets_dir: Option<&Path>,
     ssh: &dyn SshExec,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     run_with(
@@ -216,9 +173,14 @@ pub fn run(
         ssh,
         &mut out,
         &mut err,
+        color,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the writer seam keeps `run`'s output injection explicit"
+)]
 pub(crate) fn run_with(
     json_path: &Path,
     target: &str,
@@ -227,7 +189,9 @@ pub(crate) fn run_with(
     ssh: &dyn SshExec,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(), ConfigError> {
+    color: bool,
+) -> Result<(), NuciError> {
+    let style = Style { on: color };
     let compiled = compile_config(
         json_path,
         secrets_dir,
@@ -245,11 +209,10 @@ pub(crate) fn run_with(
         map: desired_map,
         removed,
     } = desired(&compiled.resolved_root.settings, raw_uci);
-    let masked_desired = desired(
-        &compiled.masked_root.settings,
-        compiled.masked_root.raw_uci.as_deref().unwrap_or_default(),
-    )
-    .map;
+    let masked_desired: BTreeMap<String, String> = desired_map
+        .iter()
+        .map(|(key, value)| (key.clone(), compiled.secrets.redact(value)))
+        .collect();
 
     let wiped = declared_list_types(&compiled.resolved_root.settings);
 
@@ -274,7 +237,7 @@ pub(crate) fn run_with(
         return Ok(());
     }
 
-    let uci_cmd = build_discovery_command(&managed);
+    let uci_cmd = cmd::svc::discovery(&managed);
     let _ = writeln!(
         err,
         "Fetching current configuration & services from {target} (read-only)..."
@@ -309,7 +272,7 @@ pub(crate) fn run_with(
         PkgBackend::try_from(declared_pm.as_str())?
     };
     let packages = compiled.resolved_root.packages.clone().unwrap_or_default();
-    let state_cmd = build_state_command(&packages, backend)?;
+    let state_cmd = cmd::pkg::state(&packages, backend)?;
     let state_output = ssh.exec(target, &state_cmd, None, config)?;
     if config.verbose {
         print_remote_block(config, "-- remote state output", &state_output, err);
@@ -345,12 +308,17 @@ pub(crate) fn run_with(
 
     let _ = writeln!(
         out,
-        "\n\x1b[1;36m=== Configuration Diff ({target}) ===\x1b[0m\n"
+        "\n{}\n",
+        style.paint("1;36", format!("=== Configuration Diff ({target}) ==="))
     );
     if !config.show_secrets && !secret_bearing.is_empty() {
         let _ = writeln!(
             out,
-            "\x1b[90mSecret values are masked as <secret:name>; pass --show-secrets to print plaintext.\x1b[0m"
+            "{}",
+            style.paint(
+                "90",
+                "Secret values are masked as <secret:name>; pass --show-secrets to print plaintext."
+            )
         );
     }
 
@@ -379,14 +347,22 @@ pub(crate) fn run_with(
                         .get(key)
                         .map_or("(value hidden)", |s| s.as_str())
                 };
-                let _ = writeln!(out, "\x1b[32m+ {key}={}\x1b[0m", show_val(shown));
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    style.paint("32", format!("+ {key}={}", show_val(shown)))
+                );
                 adds += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
                 }
             }
             (Some(r), None) => {
-                let _ = writeln!(out, "\x1b[31m- {key}={}\x1b[0m", show_val(r));
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    style.paint("31", format!("- {key}={}", show_val(r)))
+                );
                 dels += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
@@ -405,12 +381,26 @@ pub(crate) fn run_with(
                         .map_or("(value hidden)", |s| s.as_str());
                     let _ = writeln!(
                         out,
-                        "\x1b[33m~ {key}={} (changed; previous value hidden)\x1b[0m",
-                        show_val(masked)
+                        "{}",
+                        style.paint(
+                            "33",
+                            format!(
+                                "~ {key}={} (changed; previous value hidden)",
+                                show_val(masked)
+                            )
+                        )
                     );
                 } else {
-                    let _ = writeln!(out, "\x1b[31m- {key}={}\x1b[0m", show_val(r));
-                    let _ = writeln!(out, "\x1b[32m+ {key}={}\x1b[0m", show_val(d));
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        style.paint("31", format!("- {key}={}", show_val(r)))
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        style.paint("32", format!("+ {key}={}", show_val(d)))
+                    );
                 }
             }
             _ => same += 1,
@@ -419,19 +409,28 @@ pub(crate) fn run_with(
 
     let _ = writeln!(
         out,
-        "\n\x1b[1mSummary:\x1b[0m \x1b[32m{adds} to add\x1b[0m, \x1b[31m{dels} to remove\x1b[0m, \x1b[33m{mods} to change\x1b[0m, {same} unchanged."
+        "\n{} {}, {}, {}, {same} unchanged.",
+        style.paint("1", "Summary:"),
+        style.paint("32", format!("{adds} to add")),
+        style.paint("31", format!("{dels} to remove")),
+        style.paint("33", format!("{mods} to change")),
     );
     if ignored > 0 {
         let _ = writeln!(
             out,
-            "\x1b[90m{ignored} key(s) deploy leaves untouched were ignored.\x1b[0m"
+            "{}",
+            style.paint(
+                "90",
+                format!("{ignored} key(s) deploy leaves untouched were ignored.")
+            )
         );
     }
 
     if !affected.is_empty() {
         let _ = writeln!(
             out,
-            "\n\x1b[1;33mAffected services (auto-discovered):\x1b[0m"
+            "\n{}",
+            style.paint("1;33", "Affected services (auto-discovered):")
         );
         for cfg in &affected {
             match service_map.get(cfg) {
@@ -449,17 +448,17 @@ pub(crate) fn run_with(
     if let Some(packages) = &compiled.resolved_root.packages
         && !packages.is_empty()
     {
-        let _ = writeln!(out, "\n\x1b[1;35m[Packages]\x1b[0m");
+        let _ = writeln!(out, "\n{}", style.paint("1;35", "[Packages]"));
         for spec in packages {
             let action = PackageAction::parse(spec)?;
             let name = action.name();
             let is_installed = pkg_state.get(name).copied().unwrap_or(false);
 
             let line = match (action.is_remove(), is_installed) {
-                (true, true) => format!("  \x1b[31m- {name}  (To Remove)\x1b[0m"),
-                (true, false) => format!("  \x1b[90m{name}  (Already Absent)\x1b[0m"),
-                (false, true) => format!("  \x1b[90m{spec}  (Installed)\x1b[0m"),
-                (false, false) => format!("  \x1b[32m+ {spec}  (To Install)\x1b[0m"),
+                (true, true) => style.paint("31", format!("  - {name}  (To Remove)")),
+                (true, false) => style.paint("90", format!("  {name}  (Already Absent)")),
+                (false, true) => style.paint("90", format!("  {spec}  (Installed)")),
+                (false, false) => style.paint("32", format!("  + {spec}  (To Install)")),
             };
             let _ = writeln!(out, "{line}");
         }
@@ -482,36 +481,43 @@ pub(crate) fn run_with(
             .collect();
         let _ = writeln!(
             out,
-            "\n\x1b[1;35m[SSH Keys] ({} desired)\x1b[0m",
-            ssh_keys.len()
+            "\n{}",
+            style.paint("1;35", format!("[SSH Keys] ({} desired)", ssh_keys.len()))
         );
         if missing.is_empty() {
             let _ = writeln!(
                 out,
-                "  \x1b[90mAll {} key(s) already synced\x1b[0m",
-                ssh_keys.len()
+                "  {}",
+                style.paint(
+                    "90",
+                    format!("All {} key(s) already synced", ssh_keys.len())
+                )
             );
         } else {
             let _ = writeln!(
                 out,
-                "  \x1b[32m+ {}/{} key(s) to deploy\x1b[0m",
-                missing.len(),
-                ssh_keys.len()
+                "  {}",
+                style.paint(
+                    "32",
+                    format!("+ {}/{} key(s) to deploy", missing.len(), ssh_keys.len())
+                )
             );
         }
     }
 
     if compiled.secrets.contains_key("root_password") {
-        let _ = writeln!(out, "\n\x1b[1;35m[Root Password]\x1b[0m");
+        let _ = writeln!(out, "\n{}", style.paint("1;35", "[Root Password]"));
         if remote_shadow.is_empty() {
             let _ = writeln!(
                 out,
-                "  \x1b[32mWill be set (target has no root password)\x1b[0m"
+                "  {}",
+                style.paint("32", "Will be set (target has no root password)")
             );
         } else {
             let _ = writeln!(
                 out,
-                "  \x1b[90mManaged (target root password already set)\x1b[0m"
+                "  {}",
+                style.paint("90", "Managed (target root password already set)")
             );
         }
     }
@@ -536,7 +542,7 @@ mod tests {
             cmd: &str,
             _stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             if cmd.contains("command -v apk") {
                 return Ok("opkg\n".into());
             }
@@ -601,6 +607,7 @@ mod tests {
             &ssh,
             &mut out,
             &mut err,
+            false,
         )
         .unwrap();
         (
@@ -610,6 +617,10 @@ mod tests {
     }
 
     fn run_with_uci(config_json: &str, uci_show: &str) -> String {
+        run_with_uci_color(config_json, uci_show, false)
+    }
+
+    fn run_with_uci_color(config_json: &str, uci_show: &str, color: bool) -> String {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), config_json).unwrap();
         let ssh = DiffSsh {
@@ -625,9 +636,18 @@ mod tests {
             &ssh,
             &mut out,
             &mut err,
+            color,
         )
         .unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn color_flag_controls_ansi_escapes() {
+        let config = r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}}}"#;
+        let uci = "network.lan=interface\nnetwork.lan.proto='static'";
+        assert!(run_with_uci_color(config, uci, true).contains("\x1b["));
+        assert!(!run_with_uci_color(config, uci, false).contains("\x1b["));
     }
 
     #[test]
@@ -652,6 +672,7 @@ mod tests {
             &ssh,
             &mut out,
             &mut err,
+            false,
         )
         .unwrap();
         let report = format!(
@@ -924,6 +945,7 @@ mod tests {
             &ssh,
             &mut out,
             &mut err,
+            false,
         )
         .unwrap();
 
@@ -1116,39 +1138,6 @@ mod tests {
     fn parse_services_empty() {
         let map = parse_services("");
         assert!(map.is_empty());
-    }
-
-    #[test]
-    fn build_discovery_command_contains_separator() {
-        let cmd = build_discovery_command(&["network", "wireless"]);
-        assert!(cmd.contains(SERVICE_SEPARATOR));
-        assert!(cmd.contains("uci -q show"));
-        assert!(cmd.contains("config_load"));
-    }
-
-    #[test]
-    fn build_state_command_opkg_probes_packages() {
-        let cmd =
-            build_state_command(&["luci".into(), "tcpdump".into()], PkgBackend::Opkg).unwrap();
-        assert!(cmd.contains("opkg status"));
-        assert!(cmd.contains("luci"));
-        assert!(cmd.contains(STATE_SEPARATOR));
-        assert!(cmd.contains("authorized_keys"));
-        assert!(cmd.contains("/etc/shadow"));
-    }
-
-    #[test]
-    fn build_state_command_apk_probes_packages() {
-        let cmd = build_state_command(&["luci".into()], PkgBackend::Apk).unwrap();
-        assert!(cmd.contains("apk info -e"));
-    }
-
-    #[test]
-    fn build_state_command_probes_removal_without_dash() {
-        let cmd = build_state_command(&["-wpad-basic-mbedtls".into()], PkgBackend::Opkg).unwrap();
-        assert!(cmd.contains("wpad-basic-mbedtls"));
-        assert!(!cmd.contains("opkg status \"-wpad"));
-        assert!(cmd.contains("for p in 'wpad-basic-mbedtls'"));
     }
 
     #[test]

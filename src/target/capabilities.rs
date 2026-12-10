@@ -3,7 +3,7 @@
 
 use crate::config::models::PkgBackend;
 use crate::target::deploy::{DeployConfig, SshExec};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 
 pub(crate) const PKG_MGR_PROBE: &str = "\
 if command -v apk >/dev/null 2>&1; then echo apk; \
@@ -14,23 +14,23 @@ pub fn discover_package_manager(
     ssh: &dyn SshExec,
     target: &str,
     config: &DeployConfig,
-) -> Result<PkgBackend, ConfigError> {
+) -> Result<PkgBackend, NuciError> {
     let out = ssh.exec(target, PKG_MGR_PROBE, None, config)?;
     match out.trim() {
         "apk" => Ok(PkgBackend::Apk),
         "opkg" => Ok(PkgBackend::Opkg),
-        other => Err(ConfigError::Validation(format!(
+        other => Err(NuciError::Validation(format!(
             "Could not detect a supported package manager on target {target} (probe returned: {other})"
         ))),
     }
 }
 
 /// Returns the probed backend; a mismatch is an error callers downgrade to the probe.
-pub fn resolve_backend(declared: &str, discovered: PkgBackend) -> Result<PkgBackend, ConfigError> {
+pub fn resolve_backend(declared: &str, discovered: PkgBackend) -> Result<PkgBackend, NuciError> {
     // Validate first, so a typo like "apt" is rejected before any comparison.
     let declared = PkgBackend::try_from(declared)?;
     if declared != discovered {
-        return Err(ConfigError::Validation(format!(
+        return Err(NuciError::Validation(format!(
             "declared package manager '{declared:?}' differs from target's detected '{discovered:?}'; using detected backend"
         )));
     }
@@ -52,7 +52,7 @@ mod tests {
             cmd: &str,
             _stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             assert!(
                 cmd.contains("command -v apk"),
                 "capabilities must run the probe"

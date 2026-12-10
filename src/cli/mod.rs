@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::compile::pipeline::{compile_config, render_uci_plan};
+use crate::compile::pipeline::compile_config;
 use crate::compile::secrets::SecretPolicy;
 use crate::target::deploy::secret_policy;
 use crate::target::{deploy, diff};
@@ -229,7 +229,7 @@ pub fn run() {
             eprintln!(
                 "usage:\n  nuci compile <JSON_FILE> [OPTIONS]\n  nuci diff <JSON_FILE> --target <HOST> [OPTIONS]\n  nuci deploy <JSON_FILE> --target <HOST> [OPTIONS]\nrun `nuci <SUBCOMMAND> --help` for details"
             );
-            std::process::exit(1);
+            std::process::exit(2);
         }
     }
 }
@@ -246,16 +246,7 @@ fn run_compile(
             // `99-nuci-bootstrap` runs this output verbatim at first boot, and
             // package-manager commands there would fail (the imagebuilder bakes
             // packages into the image), so `--with-packages` is opt-in.
-            let (plan, packages) = if show_secrets {
-                (compiled.plan.render(), &compiled.package_commands)
-            } else {
-                // Render the twin rather than redacting the plaintext plan: redaction
-                // would also mask coincidental substrings in unrelated values.
-                (
-                    render_uci_plan(&compiled.masked_root),
-                    &compiled.masked_package_commands,
-                )
-            };
+            let (plan, packages) = compiled.display(show_secrets);
             print!("{plan}");
             if with_packages && !packages.is_empty() {
                 println!(

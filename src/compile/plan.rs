@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cmd;
 use crate::compile::uci::{ConfigUciCommands, compile_uci_commands, render_config};
 use crate::config::models::Root;
 use crate::shell::guard;
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 
 pub struct Plan {
     removals: BTreeMap<String, Removal>,
@@ -20,7 +21,7 @@ struct Removal {
 }
 
 impl Plan {
-    pub fn build(root: &Root) -> Result<Self, ConfigError> {
+    pub fn build(root: &Root) -> Result<Self, NuciError> {
         let mut removals: BTreeMap<String, Removal> = BTreeMap::new();
         for entry in root.remove.iter().flatten() {
             let Some((config, section)) = entry.split_once('.') else {
@@ -70,15 +71,15 @@ impl Plan {
                     ""
                 };
                 out.push_str(&guard(
-                    &format!("uci -q get {key} >/dev/null 2>&1"),
-                    &format!("uci -q delete {key}{mark}"),
+                    &cmd::uci::get_quiet(&key),
+                    &format!("{}{mark}", cmd::uci::delete(&key)),
                 ));
                 out.push('\n');
             }
             if removal.commit_here {
                 out.push_str(&guard(
                     "[ \"$_nuci_removed\" = 1 ]",
-                    &format!("uci commit {config}"),
+                    &cmd::uci::commit(config),
                 ));
                 out.push('\n');
             }
@@ -97,7 +98,8 @@ impl Plan {
         if !needed.is_empty() {
             out.push_str("\n# Ensure config files exist for raw UCI lines below\n");
             for config in &needed {
-                out.push_str(&format!("touch /etc/config/{config}\n"));
+                out.push_str(&cmd::fs::touch(&format!("/etc/config/{config}")));
+                out.push('\n');
             }
         }
         out.push_str("\n# Raw UCI escape hatch (verbatim)\n");

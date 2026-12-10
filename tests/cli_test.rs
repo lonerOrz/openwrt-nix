@@ -7,7 +7,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{apk_json_path, opkg_json_path, with_sops_env, write_tmp_json};
-use nuci::compile::pipeline::{compile_config, render_uci_plan};
+use nuci::compile::pipeline::compile_config;
 use nuci::compile::secrets::SecretPolicy;
 
 #[test]
@@ -142,7 +142,9 @@ fn render_uci_plan_matches_compiled_batch() {
     let compiled = compile_config(&config, Some(&secrets), SecretPolicy::Decrypt, None).unwrap();
 
     assert_eq!(
-        render_uci_plan(&compiled.resolved_root),
+        nuci::compile::plan::Plan::build(&compiled.resolved_root)
+            .unwrap()
+            .render(),
         compiled.plan.render(),
         "the stored plan must be exactly the render of the resolved root"
     );
@@ -151,7 +153,7 @@ fn render_uci_plan_matches_compiled_batch() {
         "the plaintext plan carries the secret"
     );
     assert!(
-        render_uci_plan(&compiled.masked_root).contains("<secret:wifi_key>"),
+        compiled.masked_plan.render().contains("<secret:wifi_key>"),
         "the masked twin renders the token instead of the plaintext"
     );
 }

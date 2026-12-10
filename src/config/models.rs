@@ -1,4 +1,4 @@
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
@@ -157,13 +157,13 @@ pub enum PkgBackend {
 }
 
 impl TryFrom<&str> for PkgBackend {
-    type Error = ConfigError;
+    type Error = NuciError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "apk" => Ok(Self::Apk),
             "opkg" => Ok(Self::Opkg),
-            _ => Err(ConfigError::Validation(format!(
+            _ => Err(NuciError::Validation(format!(
                 "Unsupported package manager: {value}"
             ))),
         }

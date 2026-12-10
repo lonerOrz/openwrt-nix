@@ -1,51 +1,12 @@
 //! Renders the remote deploy script from a secret-resolved `Root`; pure, no IO.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 
+use crate::cmd;
 use crate::compile::secrets::SecretMap;
-use crate::shell::{delimiter, guard, quote};
+use crate::shell::{delimiter, quote};
 
 use crate::config::models::{FileOp, Root};
-
-fn reload_commands(
-    modified: &[String],
-    service_map: &BTreeMap<String, String>,
-    restarts: &[String],
-) -> String {
-    let mut out = String::with_capacity(512);
-    if modified.is_empty() {
-        out.push_str("if [ -x /sbin/reload_config ]; then /sbin/reload_config; fi\n");
-    } else {
-        out.push_str("if [ -x /sbin/reload_config ]; then /sbin/reload_config; else\n");
-        let mut seen = HashSet::new();
-        for config in modified {
-            let cmd = service_map
-                .get(config)
-                .cloned()
-                .unwrap_or_else(|| format!("/etc/init.d/{config} reload"));
-            if seen.insert(cmd.clone()) {
-                let bin = cmd.split_whitespace().next().unwrap_or(&cmd);
-                out.push_str(&format!("  {}\n", guard(&format!("[ -x {bin} ]"), &cmd)));
-            }
-        }
-        out.push_str("fi\n");
-    }
-
-    let mut seen = HashSet::new();
-    for name in restarts {
-        if seen.insert(name) {
-            out.push_str(&format!(
-                "{}\n",
-                guard(
-                    &format!("[ -x /etc/init.d/{name} ]"),
-                    &format!("/etc/init.d/{name} restart")
-                )
-            ));
-        }
-    }
-    out
-}
 
 /// Installs `S15nuci_rollback`, restoring `/etc/config` on next boot when a
 /// rollback is pending.
@@ -249,7 +210,7 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     script.push_str(&boot_rollback_hook());
     // Arm the watchdog before applying: it reverts only when the "apply done"
     // sentinel is absent, so a mid-apply abort or SSH drop rolls back.
-    let reload_cmds = reload_commands(
+    let reload_cmds = cmd::svc::reload(
         managed_configs,
         service_map,
         root.restart_services.as_deref().unwrap_or_default(),
@@ -257,7 +218,8 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     script.push_str(&arm_watchdog(&reload_cmds, *watchdog_timeout));
     push_guarded(&mut script, *verbose, uci_commands);
     // UCI apply completed. Mark it so the watchdog won't revert a good config.
-    script.push_str("touch /tmp/.nuci-deploy-ok\n");
+    script.push_str(&cmd::fs::touch("/tmp/.nuci-deploy-ok"));
+    script.push('\n');
 
     stage(&mut script, "reload");
     // Only reached after every prior stage succeeded, so a failed apply never
@@ -272,55 +234,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
-
-    #[test]
-    fn reload_empty_configs_skips_else() {
-        let out = reload_commands(&[], &BTreeMap::new(), &[]);
-        assert_eq!(
-            out,
-            "if [ -x /sbin/reload_config ]; then /sbin/reload_config; fi\n"
-        );
-        assert!(!out.contains("else\nfi"));
-    }
-
-    #[test]
-    fn reload_single_config() {
-        let out = reload_commands(&["dropbear".into()], &BTreeMap::new(), &[]);
-        assert!(out.contains("/etc/init.d/dropbear reload"));
-        assert!(!out.contains("network restart"));
-    }
-
-    #[test]
-    fn reload_uses_dynamic_map() {
-        let mut map = BTreeMap::new();
-        map.insert("dhcp".into(), "/etc/init.d/dnsmasq reload".into());
-        let out = reload_commands(&["dhcp".into()], &map, &[]);
-        assert!(out.contains("/etc/init.d/dnsmasq reload"));
-        assert!(!out.contains("/etc/init.d/dhcp reload"));
-    }
-
-    #[test]
-    fn reload_dedup_by_command() {
-        let mut map = BTreeMap::new();
-        map.insert("network".into(), "/etc/init.d/network restart".into());
-        map.insert("wireless".into(), "/etc/init.d/network restart".into());
-        let out = reload_commands(&["network".into(), "wireless".into()], &map, &[]);
-        assert_eq!(out.matches("network restart").count(), 1);
-    }
-
-    #[test]
-    fn reload_fallback_to_generic_initd() {
-        let out = reload_commands(&["custom-svc".into()], &BTreeMap::new(), &[]);
-        assert!(out.contains("/etc/init.d/custom-svc reload"));
-    }
-
-    #[test]
-    fn reload_nonempty_keeps_primary_reload_config_branch() {
-        let out = reload_commands(&["network".into()], &BTreeMap::new(), &[]);
-        assert!(out.starts_with("if [ -x /sbin/reload_config ]; then /sbin/reload_config; else"));
-        assert!(out.contains("/etc/init.d/network reload"));
-        assert!(out.trim_end().ends_with("fi"));
-    }
 
     #[test]
     fn boot_rollback_hook_restores_and_self_deletes() {
@@ -371,22 +284,6 @@ mod tests {
             "rc.d symlink not removed"
         );
     }
-    #[test]
-    fn restart_services_append_guarded_restarts() {
-        let out = reload_commands(
-            &["network".into()],
-            &BTreeMap::new(),
-            &["tinc".into(), "tinc".into()],
-        );
-        assert!(out.contains("reload_config"), "{out}");
-        assert_eq!(
-            out.matches("if [ -x /etc/init.d/tinc ]; then /etc/init.d/tinc restart; fi")
-                .count(),
-            1,
-            "one guarded restart per service:\n{out}"
-        );
-    }
-
     #[test]
     fn root_password_uses_the_configured_secret_key() {
         let json = r#"{"packageManager":"opkg","settings":{},"rootPasswordSecret":"pw"}"#;

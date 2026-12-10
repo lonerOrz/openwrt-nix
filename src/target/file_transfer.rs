@@ -1,18 +1,20 @@
 //! Remote file-write rendering and local-package transfer.
 
+use crate::cmd;
 use crate::shell::{delimiter, quote};
 use std::path::Path;
 
 use crate::config::models::{FileContent, FileOp, Root};
 use crate::target::deploy::{DeployConfig, SshExec};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 
 /// Renders the remote file-write block (per-file `mkdir`, guarded write, mode bits).
 pub fn render_file_block(files: &[FileOp]) -> String {
     let mut script = String::new();
     for (i, file) in files.iter().enumerate() {
         if file.replace {
-            script.push_str(&format!("rm -rf {}\n", quote(&file.path)));
+            script.push_str(&cmd::fs::rm_rf(&file.path));
+            script.push('\n');
             continue;
         }
         let dest = &file.path;
@@ -20,7 +22,8 @@ pub fn render_file_block(files: &[FileOp]) -> String {
         let dir_str = dir.to_string_lossy();
         // Paths are user-supplied and may hold spaces or quotes, so every
         // occurrence goes through `shell::quote`.
-        script.push_str(&format!("mkdir -p {}\n", quote(&dir_str)));
+        script.push_str(&cmd::fs::mkdir_p(&dir_str));
+        script.push('\n');
 
         let dest_quoted = quote(dest);
         let tmp_quoted = quote(&format!("{dest}.tmp"));
@@ -90,7 +93,7 @@ pub fn transfer_packages(
     root: &Root,
     config: &DeployConfig,
     ssh: &dyn SshExec,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     let local_pkgs = match &root.package_sources {
         Some(sources) => match &sources.local_packages {
             Some(pkgs) => pkgs,
@@ -103,8 +106,8 @@ pub fn transfer_packages(
         return Ok(());
     }
 
-    let staging = tempfile::tempdir()?;
     let base_dir = json_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut resolved_pkgs = Vec::with_capacity(local_pkgs.len());
     for pkg in local_pkgs {
         let path = Path::new(pkg);
         let resolved = if path.is_relative() {
@@ -118,24 +121,31 @@ pub fn transfer_packages(
             path.to_path_buf()
         };
         if !resolved.exists() {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "Local package not found: {pkg}"
             )));
         }
-        let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or(pkg);
-        std::fs::copy(&resolved, staging.path().join(filename))?;
+        // Entry names are the bare file names, so the archive unpacks straight
+        // into `/tmp` without a `./` prefix.
+        let filename = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| pkg.to_string(), ToString::to_string);
+        resolved_pkgs.push((resolved, filename));
     }
 
     crate::utils::log::info(format!("bundling {} local package(s)", local_pkgs.len()));
     let mut tar_bytes = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut tar_bytes);
-        builder
-            .append_dir_all(".", staging.path())
-            .map_err(|e| ConfigError::Deploy(format!("Failed to build tar archive: {e}")))?;
+        for (resolved, filename) in &resolved_pkgs {
+            builder
+                .append_path_with_name(resolved, filename)
+                .map_err(|e| NuciError::Deploy(format!("Failed to build tar archive: {e}")))?;
+        }
         builder
             .finish()
-            .map_err(|e| ConfigError::Deploy(format!("Failed to finalize tar archive: {e}")))?;
+            .map_err(|e| NuciError::Deploy(format!("Failed to finalize tar archive: {e}")))?;
     }
 
     crate::utils::log::info(format!("transferring to {target}:/tmp/ via ssh"));
@@ -277,5 +287,90 @@ mod tests {
             script.contains("mv -f '/etc/rc.local.tmp' '/etc/rc.local'"),
             "got: {script}"
         );
+    }
+
+    struct CaptureSsh {
+        stdin: std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl SshExec for CaptureSsh {
+        fn exec(
+            &self,
+            _target: &str,
+            _cmd: &str,
+            stdin_data: Option<&[u8]>,
+            _config: &DeployConfig,
+        ) -> Result<String, NuciError> {
+            *self.stdin.borrow_mut() = stdin_data.unwrap_or_default().to_vec();
+            Ok(String::new())
+        }
+    }
+
+    fn root_with_local_package(pkg: &str) -> Root {
+        Root {
+            package_manager: "opkg".to_string(),
+            settings: Default::default(),
+            packages: None,
+            package_sources: Some(crate::config::models::PackageSources {
+                opkg_feeds: None,
+                apk_repositories: None,
+                local_packages: Some(vec![pkg.to_string()]),
+            }),
+            ssh_keys: Vec::new(),
+            secrets: None,
+            raw_uci: None,
+            remove: None,
+            restart_services: None,
+            root_password_secret: None,
+            files: None,
+        }
+    }
+
+    fn deploy_config() -> DeployConfig {
+        DeployConfig {
+            port: 22,
+            identity_file: None,
+            force: false,
+            no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
+            verbose: false,
+            watchdog_timeout: 60,
+        }
+    }
+
+    #[test]
+    fn transfer_packages_appends_the_local_file_by_name() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = "hello_1.0_x86_64.ipk";
+        let pkg = dir.path().join(name);
+        let body = b"package bytes";
+        std::fs::write(&pkg, body).unwrap();
+        let json_path = dir.path().join("network.json");
+
+        let ssh = CaptureSsh {
+            stdin: std::cell::RefCell::new(Vec::new()),
+        };
+        transfer_packages(
+            &json_path,
+            "router",
+            &root_with_local_package(pkg.to_str().unwrap()),
+            &deploy_config(),
+            &ssh,
+        )
+        .unwrap();
+
+        let data = ssh.stdin.into_inner();
+        let mut archive = tar::Archive::new(&data[..]);
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().expect("one entry").unwrap();
+        assert!(entry.header().entry_type().is_file());
+        assert_eq!(entry.path().unwrap(), Path::new(name));
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        assert_eq!(content, body);
+        assert!(entries.next().is_none(), "only one entry");
     }
 }

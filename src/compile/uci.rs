@@ -2,11 +2,12 @@
 //!
 //! Ops render one `uci <verb>` line each so `set -e` aborts at the first failure.
 
+use crate::cmd;
 use crate::config::models::Section;
 use crate::config::uci_key::{anonymous_option_key, named_option_key};
 use crate::config::uci_layout::SectionIndex;
 use crate::shell::{guard, push_escaped_single_quotes};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::fmt::Write as FmtWrite;
@@ -39,20 +40,20 @@ pub enum UciValue {
 }
 
 impl UciValue {
-    fn try_from_json(val: &Value) -> Result<Self, ConfigError> {
-        fn scalar(item: &Value) -> Result<UciScalar, ConfigError> {
+    fn try_from_json(val: &Value) -> Result<Self, NuciError> {
+        fn scalar(item: &Value) -> Result<UciScalar, NuciError> {
             match item {
                 Value::String(s) => Ok(UciScalar::String(s.clone())),
                 Value::Number(n) => {
                     let i = n.as_i64().ok_or_else(|| {
-                        ConfigError::Validation(format!(
+                        NuciError::Validation(format!(
                             "{n} is not a supported (integer) value type"
                         ))
                     })?;
                     Ok(UciScalar::Integer(i))
                 }
                 Value::Bool(b) => Ok(UciScalar::Boolean(*b)),
-                _ => Err(ConfigError::Validation(format!(
+                _ => Err(NuciError::Validation(format!(
                     "{item:?} is not a supported list value type"
                 ))),
             }
@@ -62,7 +63,7 @@ impl UciValue {
             Value::String(s) => Ok(UciValue::Scalar(UciScalar::String(s.clone()))),
             Value::Number(n) => {
                 let i = n.as_i64().ok_or_else(|| {
-                    ConfigError::Validation(format!("{n} is not a supported value type"))
+                    NuciError::Validation(format!("{n} is not a supported value type"))
                 })?;
                 Ok(UciValue::Scalar(UciScalar::Integer(i)))
             }
@@ -74,7 +75,7 @@ impl UciValue {
                 }
                 Ok(UciValue::List(elems))
             }
-            _ => Err(ConfigError::Validation(format!(
+            _ => Err(NuciError::Validation(format!(
                 "{val:?} is not a supported option value type"
             ))),
         }
@@ -122,7 +123,7 @@ pub struct ConfigUciCommands {
 
 pub fn compile_uci_commands(
     configs: &IndexMap<String, IndexMap<String, Section>>,
-) -> Result<Vec<ConfigUciCommands>, ConfigError> {
+) -> Result<Vec<ConfigUciCommands>, NuciError> {
     let mut out = Vec::new();
 
     for (config_name, sections) in configs {
@@ -231,29 +232,25 @@ fn render_value_scalar(out: &mut String, scalar: &UciScalar) {
 fn render_set_line(out: &mut String, path: &str, value: &UciValue) {
     match value {
         UciValue::Scalar(scalar) => {
-            let _ = write!(out, "set {path}=");
-            render_value_scalar(out, scalar);
+            let mut rendered = String::new();
+            render_value_scalar(&mut rendered, scalar);
+            out.push_str(&cmd::uci::set_line(path, &rendered));
             out.push('\n');
         }
         UciValue::List(elems) => {
             for elem in elems {
-                let _ = write!(out, "add_list {path}=");
-                render_value_scalar(out, elem);
+                let mut rendered = String::new();
+                render_value_scalar(&mut rendered, elem);
+                out.push_str(&cmd::uci::add_list(path, &rendered));
                 out.push('\n');
             }
         }
     }
 }
 
-/// `@type[0]` re-indexes after each delete, so the loop drains every section of
-/// the type, named ones included.
 pub(crate) fn render_wipe(out: &mut String, config: &str, section_type: &str) {
-    // `@type[N]` counts named sections too, so `delete @type[0]` in a loop takes
-    // a named one with it. Delete the anonymous refs last-first so indices hold.
-    let _ = writeln!(
-        out,
-        "for s in $(uci show {config} | sed -n 's/^{config}\\.\\(@{section_type}\\[[0-9]*\\]\\)=.*/\\1/p' | awk '{{a[NR]=$0}} END {{for (i=NR; i>0; i--) print a[i]}}'); do uci -q delete \"{config}.$s\"; done"
-    );
+    out.push_str(&cmd::uci::wipe_anonymous(config, section_type));
+    out.push('\n');
 }
 
 pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
@@ -269,30 +266,27 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
         match command {
             UciCommand::DeleteNamed { section } => {
                 let key = section.key();
-                let _ = writeln!(
-                    uci_cmds,
-                    "{}",
-                    guard(
-                        &format!("uci -q get {key}"),
-                        &format!("uci -q delete {key}")
-                    )
-                );
+                uci_cmds.push_str(&guard(&cmd::uci::get(&key), &cmd::uci::delete(&key)));
+                uci_cmds.push('\n');
             }
             UciCommand::Add {
                 config,
                 section_type,
             } => {
-                let _ = writeln!(uci_cmds, "add {config} {section_type}");
+                uci_cmds.push_str(&cmd::uci::add(config, section_type));
+                uci_cmds.push('\n');
             }
             UciCommand::SetSectionType { path, type_name } => {
-                let _ = writeln!(uci_cmds, "set {path}={type_name}");
+                uci_cmds.push_str(&cmd::uci::set_line(path, type_name));
+                uci_cmds.push('\n');
             }
             UciCommand::Set { path, value } => {
                 render_set_line(&mut uci_cmds, path, value);
             }
             UciCommand::AddList { path, value } => {
-                let _ = write!(uci_cmds, "add_list {path}=");
-                render_value_scalar(&mut uci_cmds, value);
+                let mut rendered = String::new();
+                render_value_scalar(&mut rendered, value);
+                uci_cmds.push_str(&cmd::uci::add_list(path, &rendered));
                 uci_cmds.push('\n');
             }
         }
@@ -303,20 +297,10 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
 
     if !uci_cmds.is_empty() {
         // `touch` first so `set`/`add` have a file, then commit per config so a
-        // failing op cannot reach this config's commit. Shell guards (`if …`)
-        // pass through verbatim; every other line gets the `uci ` prefix.
-        let _ = writeln!(out, "touch /etc/config/{config_name}");
-        for line in uci_cmds.lines() {
-            if line.starts_with("if ")
-                || line.starts_with("then ")
-                || line.starts_with("else")
-                || line.starts_with("fi")
-            {
-                let _ = writeln!(out, "{line}");
-            } else {
-                let _ = writeln!(out, "uci {line}");
-            }
-        }
+        // failing op cannot reach this config's commit.
+        out.push_str(&cmd::fs::touch(&format!("/etc/config/{config_name}")));
+        out.push('\n');
+        out.push_str(&uci_cmds);
         let _ = writeln!(out, "uci commit {config_name}");
     }
 }
@@ -324,7 +308,7 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
 pub fn compile_and_render(
     writer: &mut String,
     configs: &IndexMap<String, IndexMap<String, Section>>,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     for cmd in compile_uci_commands(configs)? {
         render_config(writer, &cmd);
     }
@@ -384,7 +368,7 @@ mod tests {
             "system.hostname",
             &UciValue::Scalar(UciScalar::String("test".into())),
         );
-        assert_eq!(out, "set system.hostname='test'\n");
+        assert_eq!(out, "uci set system.hostname='test'\n");
     }
 
     #[test]
@@ -395,7 +379,7 @@ mod tests {
             "dhcp.start",
             &UciValue::Scalar(UciScalar::Integer(100)),
         );
-        assert_eq!(out, "set dhcp.start='100'\n");
+        assert_eq!(out, "uci set dhcp.start='100'\n");
     }
 
     #[test]
@@ -406,7 +390,7 @@ mod tests {
             "wifi.enabled",
             &UciValue::Scalar(UciScalar::Boolean(true)),
         );
-        assert_eq!(out, "set wifi.enabled='1'\n");
+        assert_eq!(out, "uci set wifi.enabled='1'\n");
     }
 
     #[test]
@@ -417,7 +401,7 @@ mod tests {
             "wifi.enabled",
             &UciValue::Scalar(UciScalar::Boolean(false)),
         );
-        assert_eq!(out, "set wifi.enabled='0'\n");
+        assert_eq!(out, "uci set wifi.enabled='0'\n");
     }
 
     #[test]
@@ -443,7 +427,7 @@ mod tests {
             "sys.name",
             &UciValue::Scalar(UciScalar::String("it's".into())),
         );
-        assert_eq!(out, "set sys.name='it'\\''s'\n");
+        assert_eq!(out, "uci set sys.name='it'\\''s'\n");
     }
 
     #[test]

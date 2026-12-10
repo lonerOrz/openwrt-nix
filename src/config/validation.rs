@@ -1,6 +1,6 @@
 use crate::config::models::{FileContent, FileSpec, Root, Section};
 use crate::config::package::{PackageAction, RemotePath};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use serde_json::Value;
 use std::path::Path;
 
@@ -27,21 +27,19 @@ pub(crate) fn is_valid_uci_type(s: &str) -> bool {
 /// Reject values UCI cannot represent or our transport would corrupt: NUL is
 /// dropped by the shell (exit 0), C0 controls are rejected by `uci`, and a
 /// newline splits the one-option-per-line buffer; `uci` 23.05.5/25.12.02 agree.
-fn validate_uci_value_chars(value: &str, where_: &str) -> Result<(), ConfigError> {
+fn validate_uci_value_chars(value: &str, where_: &str) -> Result<(), NuciError> {
     let bad = value.chars().find(|c| {
         let c = *c as u32;
         // C0 controls, minus tab (0x09), which UCI stores and round-trips.
         (c < 0x20 && c != 0x09) || c == 0x00
     });
     if let Some(bad) = bad {
-        return Err(super::super::utils::error::ConfigError::Validation(
-            format!(
-                "{where_} contains a character that cannot be stored reliably (U+{:04X}); \
+        return Err(super::super::utils::error::NuciError::Validation(format!(
+            "{where_} contains a character that cannot be stored reliably (U+{:04X}); \
              NUL bytes are silently dropped by the shell, other control characters \
              are rejected by uci, and a newline would split the command",
-                bad as u32
-            ),
-        ));
+            bad as u32
+        )));
     }
     Ok(())
 }
@@ -50,36 +48,30 @@ fn validate_section_options(
     options: &indexmap::IndexMap<String, Value>,
     config_name: &str,
     section_path: &str,
-) -> Result<(), super::super::utils::error::ConfigError> {
+) -> Result<(), super::super::utils::error::NuciError> {
     for (opt_name, opt_val) in options {
         if !is_valid_uci_identifier(opt_name) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "Invalid option '{opt_name}' in {config_name}.{section_path}: only [a-zA-Z0-9_] allowed"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "Invalid option '{opt_name}' in {config_name}.{section_path}: only [a-zA-Z0-9_] allowed"
+            )));
         }
         if matches!(opt_val, Value::Null) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("{config_name}.{section_path}.{opt_name} has null value"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} has null value"
+            )));
         }
         if matches!(opt_val, Value::Object(_)) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "{config_name}.{section_path}.{opt_name} is an object; UCI option values must be a scalar or a list of scalars"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} is an object; UCI option values must be a scalar or a list of scalars"
+            )));
         }
         // UCI has no float type; the renderer would fail after validation passed.
         if let Value::Number(n) = opt_val
             && n.as_i64().is_none()
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "{config_name}.{section_path}.{opt_name} is {n}; UCI option values must be a string, an integer, or a boolean"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} is {n}; UCI option values must be a string, an integer, or a boolean"
+            )));
         }
         if let Value::String(s) = opt_val {
             if s.is_empty() {
@@ -99,25 +91,19 @@ fn validate_section_options(
                     Value::Number(n) if n.as_i64().is_some() => {}
                     Value::Bool(_) => {}
                     Value::Number(n) => {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "{config_name}.{section_path}.{opt_name}[{i}] is {n}; UCI list values must be a string, an integer, or a boolean"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name}[{i}] is {n}; UCI list values must be a string, an integer, or a boolean"
+                        )));
                     }
                     Value::Null => {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
+                        )));
                     }
                     Value::Object(_) | Value::Array(_) => {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "{config_name}.{section_path}.{opt_name} contains a nested value; UCI list values must be scalars"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name} contains a nested value; UCI list values must be scalars"
+                        )));
                     }
                 }
             }
@@ -129,22 +115,22 @@ fn validate_section_options(
 /// Validate the `rawUci` escape hatch: lines are emitted verbatim into the deploy
 /// script, so they must be a metacharacter-free `uci` command. Called again after
 /// secret interpolation, since an interpolated secret can introduce metacharacters.
-pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError> {
+pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), NuciError> {
     let Some(raw) = raw else {
         return Ok(());
     };
     for (i, line) in raw.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return Err(ConfigError::Validation(format!("rawUci[{i}] is empty")));
+            return Err(NuciError::Validation(format!("rawUci[{i}] is empty")));
         }
         if !trimmed.starts_with("uci ") {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "rawUci[{i}] must be a 'uci' command, got: {trimmed}"
             )));
         }
         if has_shell_metacharacter(trimmed) {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "rawUci[{i}] contains a shell metacharacter: {trimmed}"
             )));
         }
@@ -152,37 +138,31 @@ pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError
     Ok(())
 }
 
-pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::error::ConfigError> {
+pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::error::NuciError> {
     for (config_name, sections) in &root.settings {
         if !is_valid_config_name(config_name) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "Invalid config name '{config_name}': must start with a letter and contain only [a-zA-Z0-9_-]"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "Invalid config name '{config_name}': must start with a letter and contain only [a-zA-Z0-9_-]"
+            )));
         }
 
         for (section_name, section) in sections {
             match section {
                 Section::List(arr) => {
                     if arr.is_empty() {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To delete a section, list it in `uci.remove`."
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To delete a section, list it in `uci.remove`."
+                        )));
                     }
                     if !is_valid_uci_type(section_name) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid list identifier '{section_name}' in config '{config_name}': only [a-zA-Z0-9_-] allowed"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid list identifier '{section_name}' in config '{config_name}': only [a-zA-Z0-9_-] allowed"
+                        )));
                     }
 
                     for (idx, item) in arr.iter().enumerate() {
                         if !is_valid_uci_type(&item.section_type) {
-                            return Err(super::super::utils::error::ConfigError::Validation(
+                            return Err(super::super::utils::error::NuciError::Validation(
                                 format!(
                                     "Invalid type '{}' in {config_name}.@{section_name}[{idx}]",
                                     item.section_type
@@ -195,19 +175,15 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                 }
                 Section::Named(section) => {
                     if !is_valid_uci_identifier(section_name) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid section '{section_name}' in config '{config_name}': only [a-zA-Z0-9_] allowed (no digits at start)"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid section '{section_name}' in config '{config_name}': only [a-zA-Z0-9_] allowed (no digits at start)"
+                        )));
                     }
                     if !is_valid_uci_type(&section.section_type) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid type '{}' in {config_name}.{section_name}",
-                                section.section_type
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid type '{}' in {config_name}.{section_name}",
+                            section.section_type
+                        )));
                     }
                     validate_section_options(&section.options, config_name, section_name)?;
                 }
@@ -231,7 +207,7 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| {
-                    super::super::utils::error::ConfigError::Validation(format!(
+                    super::super::utils::error::NuciError::Validation(format!(
                         "package_sources.local_packages[{i}] must be a file path: {p}"
                     ))
                 })?;
@@ -241,22 +217,18 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 
     for key in &root.ssh_keys {
         if !is_valid_authorized_key(key) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "sshKeys entry is not a valid authorized_keys line (must be a single line, no shell metacharacters): {key}"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "sshKeys entry is not a valid authorized_keys line (must be a single line, no shell metacharacters): {key}"
+            )));
         }
     }
 
     if let Some(services) = &root.restart_services {
         for (i, name) in services.iter().enumerate() {
             if !is_valid_config_name(name) {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "restartServices[{i}] must be an init script name ([a-zA-Z0-9_-]), got: {name}"
-                    ),
-                ));
+                return Err(super::super::utils::error::NuciError::Validation(format!(
+                    "restartServices[{i}] must be an init script name ([a-zA-Z0-9_-]), got: {name}"
+                )));
             }
         }
     }
@@ -264,11 +236,9 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
     if let Some(key) = &root.root_password_secret
         && (key.is_empty() || key.chars().any(char::is_whitespace))
     {
-        return Err(super::super::utils::error::ConfigError::Validation(
-            format!(
-                "rootPasswordSecret must be a non-empty secret key without whitespace, got: {key:?}"
-            ),
-        ));
+        return Err(super::super::utils::error::NuciError::Validation(format!(
+            "rootPasswordSecret must be a non-empty secret key without whitespace, got: {key:?}"
+        )));
     }
 
     validate_remove(root)?;
@@ -280,74 +250,68 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 /// the path checks apply to it too.
 pub(crate) fn validate_files(
     files: &[FileSpec],
-) -> Result<(), super::super::utils::error::ConfigError> {
+) -> Result<(), super::super::utils::error::NuciError> {
     for (i, file) in files.iter().enumerate() {
         let path = &file.path;
         if !path.starts_with('/') {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("files[{i}].path must be absolute, got: {path}"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].path must be absolute, got: {path}"
+            )));
         }
         if std::path::Path::new(path)
             .components()
             .any(|c| c == std::path::Component::ParentDir)
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("files[{i}].path must not contain '..': {path}"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].path must not contain '..': {path}"
+            )));
         }
         if let Some(sum) = &file.checksum
             && !is_valid_sha256(sum)
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
+            )));
         }
         if let Some(mode) = &file.mode
             && !is_valid_file_mode(mode)
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"
+            )));
         }
         if let FileContent::Base64(payload) = &file.content
             && !is_valid_base64(payload)
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
+            )));
         }
     }
     Ok(())
 }
 
-fn validate_remove(root: &Root) -> Result<(), super::super::utils::error::ConfigError> {
+fn validate_remove(root: &Root) -> Result<(), super::super::utils::error::NuciError> {
     for (i, entry) in root.remove.iter().flatten().enumerate() {
         let Some((config, section)) = entry.split_once('.') else {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("remove[{i}] must be 'config.section', got: {entry}"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] must be 'config.section', got: {entry}"
+            )));
         };
         if !is_valid_config_name(config) || !is_valid_uci_identifier(section) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "remove[{i}] must name a named section as 'config.section' \
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] must name a named section as 'config.section' \
                  (config [a-zA-Z0-9_-], section [a-zA-Z0-9_]), got: {entry}"
-                ),
-            ));
+            )));
         }
         if root
             .settings
             .get(config)
             .is_some_and(|sections| sections.contains_key(section))
         {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("remove[{i}] deletes '{entry}', which settings also declares"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] deletes '{entry}', which settings also declares"
+            )));
         }
     }
     Ok(())

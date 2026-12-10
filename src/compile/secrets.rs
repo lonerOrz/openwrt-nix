@@ -1,5 +1,5 @@
 use crate::config::models::{FileContent, Root, Section};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -160,7 +160,7 @@ pub(crate) fn interpolate_secrets<'a>(
     option_val: &'a str,
     secrets: &HashMap<String, String>,
     strict: bool,
-) -> Result<Cow<'a, str>, ConfigError> {
+) -> Result<Cow<'a, str>, NuciError> {
     if !option_val.contains('@') {
         return Ok(Cow::Borrowed(option_val));
     }
@@ -189,7 +189,7 @@ pub(crate) fn interpolate_secrets<'a>(
                     });
 
                 if is_valid_identifier && strict {
-                    return Err(ConfigError::Validation(format!(
+                    return Err(NuciError::Validation(format!(
                         "No secret named '{secret_name}' is defined (referenced as @{secret_name}@)"
                     )));
                 } else {
@@ -213,7 +213,7 @@ fn resolve_value(
     val: &mut Value,
     secrets: &HashMap<String, String>,
     strict: bool,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     match val {
         Value::String(s) => {
             let interpolated = interpolate_secrets(s, secrets, strict)?;
@@ -235,7 +235,7 @@ pub(crate) fn resolve_secrets(
     mut root: Root,
     secrets: &HashMap<String, String>,
     strict: bool,
-) -> Result<Root, ConfigError> {
+) -> Result<Root, NuciError> {
     for sections in root.settings.values_mut() {
         for section in sections.values_mut() {
             match section {
@@ -290,7 +290,7 @@ pub(crate) fn resolve_file_secrets(
     files: &mut [crate::config::models::FileOp],
     secrets: &HashMap<String, String>,
     strict: bool,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     for file in files {
         if let FileContent::Text(text) = &mut file.body {
             let interpolated = interpolate_secrets(text, secrets, strict)?;
@@ -303,7 +303,7 @@ pub(crate) fn resolve_file_secrets(
     Ok(())
 }
 
-pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>, ConfigError> {
+pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>, NuciError> {
     let dir = Path::new(dir_path);
     let mut secrets = HashMap::new();
     if !dir.is_dir() {
@@ -320,7 +320,7 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
             let parsed: Value = serde_json::from_reader(BufReader::new(sec_file))?;
 
             let Value::Object(obj) = parsed else {
-                return Err(ConfigError::Validation(format!(
+                return Err(NuciError::Validation(format!(
                     "Secret file '{}' must contain a JSON object at the top level",
                     path.display()
                 )));
@@ -331,7 +331,7 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
                     continue;
                 }
                 if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
-                    return Err(ConfigError::Validation(format!(
+                    return Err(NuciError::Validation(format!(
                         "Secret key '{}' conflicts with a different value; second definition in '{}'",
                         conflict,
                         path.display()
@@ -349,11 +349,11 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
 pub(crate) fn merge_secrets(
     existing: &mut HashMap<String, String>,
     incoming: HashMap<String, String>,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     for (k, v) in incoming {
         if let Some(prev) = existing.get(&k) {
             if prev != &v {
-                return Err(ConfigError::Validation(format!(
+                return Err(NuciError::Validation(format!(
                     "Secret key '{k}' conflicts with a different value from another secret \
                      source; SOPS and the secrets directory must agree"
                 )));
@@ -365,7 +365,7 @@ pub(crate) fn merge_secrets(
     Ok(())
 }
 
-pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, ConfigError> {
+pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, NuciError> {
     let mut secrets = HashMap::new();
     let sops_files = match root.secrets.as_ref().and_then(|s| s.sops.as_ref()) {
         Some(sops) => &sops.files,
@@ -374,7 +374,7 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
 
     for file in sops_files {
         if !Path::new(file).exists() {
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "Configured SOPS file not found: {file}"
             )));
         }
@@ -382,11 +382,11 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
         let output = Command::new("sops")
             .args(["-d", "--output-type", "json", file])
             .output()
-            .map_err(|e| ConfigError::Sops(format!("Failed to run sops: {e}")))?;
+            .map_err(|e| NuciError::Sops(format!("Failed to run sops: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "Failed to decrypt sops file: {file}{}",
                 if stderr.is_empty() {
                     String::new()
@@ -397,10 +397,10 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
         }
 
         let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| ConfigError::Sops(format!("Failed to parse decrypted JSON: {e}")))?;
+            .map_err(|e| NuciError::Sops(format!("Failed to parse decrypted JSON: {e}")))?;
 
         let Value::Object(obj) = parsed else {
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "SOPS file '{file}' must contain a JSON object at the top level"
             )));
         };
@@ -410,7 +410,7 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
                 continue;
             }
             if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
-                return Err(ConfigError::Sops(format!(
+                return Err(NuciError::Sops(format!(
                     "Secret key '{conflict}' conflicts with a different value; second definition in SOPS file '{file}'"
                 )));
             }

@@ -1,4 +1,4 @@
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 
 /// A package name matching `[A-Za-z0-9][A-Za-z0-9.+_-]*`; the charset excludes
 /// shell syntax, so a call site cannot smuggle it in.
@@ -12,13 +12,13 @@ impl PackageName {
 }
 
 impl TryFrom<&str> for PackageName {
-    type Error = ConfigError;
+    type Error = NuciError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         if is_valid_name(value) {
             Ok(Self(value.to_string()))
         } else {
-            Err(ConfigError::Validation(format!(
+            Err(NuciError::Validation(format!(
                 "Invalid package name '{value}': must match [A-Za-z0-9][A-Za-z0-9.+_-]*"
             )))
         }
@@ -43,7 +43,7 @@ pub enum PackageAction {
 
 impl PackageAction {
     /// Rejects a lone `-` or an invalid name instead of skipping the spec.
-    pub fn parse(spec: &str) -> Result<Self, ConfigError> {
+    pub fn parse(spec: &str) -> Result<Self, NuciError> {
         match spec.strip_prefix('-') {
             Some(name) => Ok(Self::Remove(PackageName::try_from(name)?)),
             None => Ok(Self::Install(PackageName::try_from(spec)?)),
@@ -71,11 +71,11 @@ pub struct RemotePath(String);
 
 impl RemotePath {
     /// Destination `/tmp/{file_name}`; the name must be a plain filename component.
-    pub fn tmp(file_name: &str) -> Result<Self, ConfigError> {
+    pub fn tmp(file_name: &str) -> Result<Self, NuciError> {
         if is_valid_name(file_name) {
             Ok(Self(format!("/tmp/{file_name}")))
         } else {
-            Err(ConfigError::Validation(format!(
+            Err(NuciError::Validation(format!(
                 "Invalid local package file name '{file_name}': must be a plain filename \
                  (no '/', whitespace, or shell metacharacters)"
             )))

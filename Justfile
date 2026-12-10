@@ -18,14 +18,14 @@ test-nix:
 
 # --- Rust tests ------------------------------------------------------------
 
-# Unit tests
+# Offline tests: library units plus the CLI surface. No container, no network.
 test-unit:
-	cargo test --lib
+	cargo test --lib --test cli_test
 
 # Integration tests. Needs Docker/Podman and access to the package feeds.
 test-integration:
 	nix develop --command cargo test \
-		--test cli_test --test images_test --test lifecycle_test --test deploy_test \
+		--test images_test --test lifecycle_test --test deploy_test \
 		--test package_test --test uci_semantics_test \
 		-- --test-threads=1
 

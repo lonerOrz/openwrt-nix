@@ -3,15 +3,14 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::cmd::{self, svc::SERVICE_SEPARATOR};
 use crate::compile::pipeline::compile_config;
 use crate::compile::secrets::SecretPolicy;
 use crate::config::models::PkgBackend;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::desired::desired;
-use crate::target::diff::{
-    SERVICE_SEPARATOR, build_discovery_command, parse_services, parse_uci_show,
-};
-use crate::utils::error::ConfigError;
+use crate::target::diff::{parse_services, parse_uci_show};
+use crate::utils::error::NuciError;
 /// Removes the staging script and watchdog pid file on early return; RAII, dropped
 /// on every `return`.
 struct StagingCleanup<'a> {
@@ -44,12 +43,9 @@ impl Drop for StagingCleanup<'_> {
         if !self.active {
             return;
         }
-        let _ = self.ssh.exec(
-            self.target,
-            "rm -f /tmp/deploy.sh /tmp/.uci-watchdog-pid",
-            None,
-            self.config,
-        );
+        let _ = self
+            .ssh
+            .exec(self.target, &cmd::fs::drop_staging(), None, self.config);
     }
 }
 
@@ -115,7 +111,7 @@ pub trait SshExec {
         cmd: &str,
         stdin_data: Option<&[u8]>,
         config: &DeployConfig,
-    ) -> Result<String, ConfigError>;
+    ) -> Result<String, NuciError>;
 }
 
 pub struct RealSsh;
@@ -127,7 +123,7 @@ impl SshExec for RealSsh {
         cmd: &str,
         stdin_data: Option<&[u8]>,
         config: &DeployConfig,
-    ) -> Result<String, ConfigError> {
+    ) -> Result<String, NuciError> {
         ssh_exec(target, cmd, stdin_data, config)
     }
 }
@@ -137,7 +133,7 @@ pub fn ssh_exec(
     cmd: &str,
     stdin_data: Option<&[u8]>,
     config: &DeployConfig,
-) -> Result<String, ConfigError> {
+) -> Result<String, NuciError> {
     let mut args = build_ssh_args(config);
     args.push(target.into());
     args.push(cmd.into());
@@ -152,26 +148,26 @@ pub fn ssh_exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| ConfigError::Deploy(format!("Failed to spawn ssh: {e}")))?;
+        .map_err(|e| NuciError::Deploy(format!("Failed to spawn ssh: {e}")))?;
 
     if let Some(data) = stdin_data
         && let Some(mut stdin) = child.stdin.take()
     {
         stdin
             .write_all(data)
-            .map_err(|e| ConfigError::Deploy(format!("Failed to write to ssh stdin: {e}")))?;
+            .map_err(|e| NuciError::Deploy(format!("Failed to write to ssh stdin: {e}")))?;
     }
 
     let output = child
         .wait_with_output()
-        .map_err(|e| ConfigError::Deploy(format!("Failed to wait for ssh: {e}")))?;
+        .map_err(|e| NuciError::Deploy(format!("Failed to wait for ssh: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
         // Surface the remote diagnostic so a failed UCI batch reports which
         // command broke.
-        return Err(ConfigError::Deploy(format!(
+        return Err(NuciError::Deploy(format!(
             "SSH command failed on {target} (exit {}): {}{}",
             output.status.code().unwrap_or(-1),
             cmd,
@@ -216,7 +212,7 @@ pub fn run(
     config: &DeployConfig,
     secrets_dir: Option<&Path>,
     ssh: &dyn SshExec,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     let mut staging_cleanup = StagingCleanup::new(target, ssh, config);
     // The target's package manager wins; probe only when the config emits
     // package-manager commands.
@@ -265,11 +261,11 @@ pub fn run(
     let mut remote_map: BTreeMap<String, String> = BTreeMap::new();
 
     if !managed_refs.is_empty() {
-        let discovery_cmd = build_discovery_command(&managed_refs);
+        let discovery_cmd = cmd::svc::discovery(&managed_refs);
         let remote_output = ssh
             .exec(target, &discovery_cmd, None, config)
             .map_err(|e| {
-                ConfigError::Deploy(format!(
+                NuciError::Deploy(format!(
                     "Failed to read current configuration from {target} before deploy: {e}"
                 ))
             })?;
@@ -345,12 +341,11 @@ pub fn run(
             verbose: config.verbose,
         },
     );
-    // Arm before uploading: `cat > /tmp/deploy.sh` writes the file before `&& sh`
-    // can fail. `umask 077` keeps its secret plaintext unreadable while it sits in /tmp.
+    // Arm before uploading: the script is written before `&& sh` can fail.
     staging_cleanup.arm();
     let deploy_out = ssh.exec(
         target,
-        "umask 077; rm -f /tmp/deploy.sh; cat > /tmp/deploy.sh && sh /tmp/deploy.sh",
+        &cmd::fs::stage_script(),
         Some(remote_script.as_bytes()),
         config,
     )?;
@@ -362,10 +357,7 @@ pub fn run(
         "waiting for target to come back ({}s rollback window)",
         config.watchdog_timeout
     ));
-    let cleanup = "test -f /tmp/.uci-watchdog-pid && kill $(cat /tmp/.uci-watchdog-pid); \
-                   rm -rf /etc/.uci-rollback-backup /etc/init.d/nuci_rollback \
-                          /etc/rc.d/S15nuci_rollback /tmp/.uci-watchdog-pid \
-                          /tmp/.nuci-deploy-ok /tmp/deploy.sh";
+    let cleanup = cmd::fs::cleanup_deploy();
     let mut connected = false;
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -385,7 +377,7 @@ pub fn run(
     }
 
     if !connected {
-        return Err(ConfigError::Deploy(
+        return Err(NuciError::Deploy(
             "Failed to reconnect within 60s. Target may have rolled back.".into(),
         ));
     }
@@ -408,7 +400,7 @@ mod tests {
             cmd: &str,
             stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             self.calls
                 .borrow_mut()
                 .push((cmd.to_string(), stdin_data.map(|d| d.to_vec())));
@@ -612,7 +604,7 @@ mod tests {
             cmd: &str,
             stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             self.calls
                 .borrow_mut()
                 .push((cmd.to_string(), stdin_data.map(|d| d.to_vec())));
@@ -1028,7 +1020,7 @@ mod tests {
             cmd: &str,
             stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             self.calls
                 .borrow_mut()
                 .push((cmd.to_string(), stdin_data.map(|d| d.to_vec())));
@@ -1036,7 +1028,7 @@ mod tests {
                 return Ok("opkg\n".to_string());
             }
             if cmd.contains("sh /tmp/deploy.sh") {
-                return Err(ConfigError::Deploy("simulated deploy failure".into()));
+                return Err(NuciError::Deploy("simulated deploy failure".into()));
             }
             Ok(String::new())
         }
