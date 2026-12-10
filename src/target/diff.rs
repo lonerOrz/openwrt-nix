@@ -1,74 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
+use crate::cmd::{self, pkg::STATE_SEPARATOR, svc::SERVICE_SEPARATOR};
 use crate::compile::pipeline::compile_config;
-use crate::config::models::{PkgBackend, Section};
+use crate::config::models::PkgBackend;
 use crate::config::package::PackageAction;
-use crate::config::uci_key::{
-    anonymous_option_key, anonymous_section_key, named_option_key, named_section_key,
-};
+use crate::config::uci_key::anonymous_section_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
-use crate::target::deploy::SshExec;
-use crate::utils::error::ConfigError;
-
-pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
-pub(crate) const STATE_SEPARATOR: &str = "===NUCI_STATE===";
-
-// OpenWrt procd limitation: no central inverse mapping from config to owning service exists.
-// The config_load grep heuristic is the community standard fallback; no official API exists to do better.
-pub(crate) fn build_discovery_command(managed: &[&str]) -> String {
-    format!(
-        "for c in {configs}; do uci -q show \"$c\" 2>/dev/null; done; \
-         echo '{sep}'; \
-         for c in {configs}; do \
-             if [ -x /etc/init.d/\"$c\" ]; then \
-                 echo \"$c:/etc/init.d/$c reload\"; \
-             elif [ \"$c\" = wireless ]; then \
-                 if [ -x /sbin/wifi ]; then echo \"wireless:/sbin/wifi reload\"; \
-                 elif [ -x /etc/init.d/network ]; then echo \"wireless:/etc/init.d/network restart\"; \
-                 else echo \"wireless:none\"; fi; \
-             else \
-                 m=$(grep -lE \"config_load .?$c.?\" /etc/init.d/* 2>/dev/null | head -n 1); \
-                 if [ -n \"$m\" ]; then echo \"$c:$m reload\"; \
-                 else echo \"$c:none\"; fi; \
-             fi; \
-         done",
-        configs = managed.join(" "),
-        sep = SERVICE_SEPARATOR,
-    )
-}
-
-pub(crate) fn build_state_command(
-    packages: &[String],
-    backend: PkgBackend,
-) -> Result<String, ConfigError> {
-    let quoted_probed: Vec<String> = packages
-        .iter()
-        .map(|p| PackageAction::parse(p).map(|a| a.quoted_name()))
-        .collect::<Result<_, _>>()?;
-
-    let mut cmd = String::new();
-    if !quoted_probed.is_empty() {
-        match backend {
-            PkgBackend::Opkg => {
-                cmd.push_str("for p in ");
-                cmd.push_str(&quoted_probed.join(" "));
-                cmd.push_str("; do opkg status \"$p\" 2>/dev/null | grep -q 'Status:.*installed' && echo \"$p:yes\" || echo \"$p:no\"; done; ");
-            }
-            PkgBackend::Apk => {
-                cmd.push_str("for p in ");
-                cmd.push_str(&quoted_probed.join(" "));
-                cmd.push_str("; do apk info -e \"$p\" >/dev/null 2>&1 && echo \"$p:yes\" || echo \"$p:no\"; done; ");
-            }
-        }
-    }
-    cmd.push_str(&format!(
-        "echo '{sep}'; cat /etc/dropbear/authorized_keys 2>/dev/null; \
-         echo '{sep}'; grep '^root:' /etc/shadow 2>/dev/null | cut -d: -f2",
-        sep = STATE_SEPARATOR
-    ));
-    Ok(cmd)
-}
+use crate::target::deploy::{SshExec, secret_policy};
+use crate::target::desired::{Desired, LIST_SEP, declared_list_types, desired, raw_uci_configs};
+use crate::utils::error::NuciError;
 
 pub(crate) fn parse_package_state(output: &str) -> BTreeMap<String, bool> {
     let mut map = BTreeMap::new();
@@ -94,72 +36,6 @@ pub(crate) fn parse_services(output: &str) -> BTreeMap<String, String> {
         }
     }
     map
-}
-
-pub(crate) fn extract_desired_map(
-    configs: &indexmap::IndexMap<String, indexmap::IndexMap<String, Section>>,
-) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-
-    for (config_name, sections) in configs {
-        for (section_name, section) in sections {
-            match section {
-                Section::Named(section) => {
-                    map.insert(
-                        named_section_key(config_name, section_name),
-                        section.section_type.clone(),
-                    );
-                    for (opt, val) in &section.options {
-                        if let Some(s) = val_str(val) {
-                            map.insert(named_option_key(config_name, section_name, opt), s);
-                        }
-                    }
-                }
-                Section::List(arr) => {
-                    // Anonymous sections are indexed per-type in UCI
-                    // (`@rule[0]`, `@rule[1]`), not by global array position.
-                    // The renderer (compile/uci.rs) uses the same per-type
-                    // counter, so this must match or remote/diff key alignment
-                    // breaks.
-                    let mut type_index: std::collections::HashMap<&str, usize> =
-                        std::collections::HashMap::new();
-                    for item in arr.iter() {
-                        let ty = &item.section_type;
-                        let idx = *type_index.entry(ty.as_str()).or_insert(0);
-                        *type_index.get_mut(ty.as_str()).unwrap() = idx + 1;
-                        map.insert(anonymous_section_key(config_name, ty, idx), ty.clone());
-                        for (opt, val) in &item.options {
-                            if let Some(s) = val_str(val) {
-                                map.insert(anonymous_option_key(config_name, ty, idx, opt), s);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    map
-}
-
-// Algorithmic decision: \u{1f} (Unit Separator) cannot appear in any UCI value,
-// so it safely delimits list elements without any escaping ambiguity.
-const LIST_SEP: &str = "\u{1f}";
-
-fn val_str(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
-        serde_json::Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().filter_map(val_str).collect();
-            if items.is_empty() {
-                None
-            } else {
-                Some(items.join(LIST_SEP))
-            }
-        }
-        _ => None,
-    }
 }
 
 fn split_uci_quoted(v: &str) -> Option<Vec<String>> {
@@ -202,6 +78,27 @@ fn show_val(s: &str) -> String {
     s.replace(LIST_SEP, ", ")
 }
 
+/// Whether `rawUci` deletes `key` or a section containing it.
+fn removed_under(key: &str, removed: &BTreeSet<String>) -> bool {
+    let mut prefix = key;
+    loop {
+        if removed.contains(prefix) {
+            return true;
+        }
+        match prefix.rsplit_once('.') {
+            Some((parent, _)) => prefix = parent,
+            None => return false,
+        }
+    }
+}
+
+/// `config.section` for a `uci show` key, named or `@type[N]`.
+fn section_root(key: &str) -> Option<String> {
+    let (config, rest) = key.split_once('.')?;
+    let section = rest.split('.').next()?;
+    Some(format!("{config}.{section}"))
+}
+
 fn sanitize_uci_value(v: &str) -> String {
     let trimmed = v.trim();
     match split_uci_quoted(trimmed) {
@@ -224,34 +121,130 @@ pub(crate) fn parse_uci_show(output: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The dump holds the target's current values, including a rotated secret's old
+/// plaintext.
+fn print_remote_block(
+    config: &crate::target::deploy::DeployConfig,
+    banner: &str,
+    output: &str,
+    err: &mut dyn Write,
+) {
+    if config.show_secrets {
+        let _ = writeln!(err, "{banner} --");
+        let _ = writeln!(err, "{output}");
+    } else {
+        let _ = writeln!(
+            err,
+            "{banner}: {} line(s), hidden (--show-secrets to print) --",
+            output.lines().count()
+        );
+    }
+}
+
+struct Style {
+    on: bool,
+}
+
+impl Style {
+    fn paint(&self, code: &str, text: impl std::fmt::Display) -> String {
+        if self.on {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
 pub fn run(
     json_path: &Path,
     target: &str,
     config: &crate::target::deploy::DeployConfig,
     secrets_dir: Option<&Path>,
     ssh: &dyn SshExec,
-) -> Result<(), ConfigError> {
-    let compiled = compile_config(json_path, secrets_dir, config.no_sops, None)?;
-    let desired = extract_desired_map(&compiled.resolved_root.settings);
+) -> Result<(), NuciError> {
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
+    run_with(
+        json_path,
+        target,
+        config,
+        secrets_dir,
+        ssh,
+        &mut out,
+        &mut err,
+        color,
+    )
+}
 
-    let managed: Vec<&str> = compiled
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the writer seam keeps `run`'s output injection explicit"
+)]
+pub(crate) fn run_with(
+    json_path: &Path,
+    target: &str,
+    config: &crate::target::deploy::DeployConfig,
+    secrets_dir: Option<&Path>,
+    ssh: &dyn SshExec,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    color: bool,
+) -> Result<(), NuciError> {
+    let style = Style { on: color };
+    let compiled = compile_config(
+        json_path,
+        secrets_dir,
+        secret_policy(config.no_sops, config.require_resolved),
+        None,
+    )?;
+    // Comparison must use plaintext: a rotated secret changes the value, and a
+    // masked comparison would report every secret as unchanged.
+    let raw_uci = compiled
         .resolved_root
-        .settings
-        .keys()
-        .map(|k| k.as_str())
+        .raw_uci
+        .as_deref()
+        .unwrap_or_default();
+    let Desired {
+        map: desired_map,
+        removed,
+    } = desired(&compiled.resolved_root.settings, raw_uci);
+    let masked_desired: BTreeMap<String, String> = desired_map
+        .iter()
+        .map(|(key, value)| (key.clone(), compiled.secrets.redact(value)))
         .collect();
 
+    let wiped = declared_list_types(&compiled.resolved_root.settings);
+
+    let mut configs: BTreeSet<String> = compiled.resolved_root.settings.keys().cloned().collect();
+    configs.extend(raw_uci_configs(raw_uci));
+    let remove_targets: BTreeSet<String> = compiled
+        .resolved_root
+        .remove
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    configs.extend(
+        remove_targets
+            .iter()
+            .filter_map(|entry| entry.split_once('.').map(|(config, _)| config.to_string())),
+    );
+    let managed: Vec<&str> = configs.iter().map(String::as_str).collect();
+
     if managed.is_empty() {
-        println!("No settings defined in config.");
+        let _ = writeln!(out, "No settings defined in config.");
         return Ok(());
     }
 
-    let uci_cmd = build_discovery_command(&managed);
-    eprintln!("Fetching current configuration & services from {target} (read-only)...");
+    let uci_cmd = cmd::svc::discovery(&managed);
+    let _ = writeln!(
+        err,
+        "Fetching current configuration & services from {target} (read-only)..."
+    );
     let remote_output = ssh.exec(target, &uci_cmd, None, config)?;
     if config.verbose {
-        eprintln!("-- remote uci output --");
-        eprintln!("{remote_output}");
+        print_remote_block(config, "-- remote uci output", &remote_output, err);
     }
 
     let mut parts = remote_output.splitn(2, SERVICE_SEPARATOR);
@@ -261,8 +254,8 @@ pub fn run(
     let remote = parse_uci_show(uci_output);
     let service_map = parse_services(services_output);
 
-    // Runtime capability discovery: the package manager actually on the target wins.
-    // Only probe when packages are declared; otherwise the declared field is sufficient.
+    // The target's package manager wins; probe only when packages are declared,
+    // since the declared field suffices otherwise.
     let declared_pm = &compiled.resolved_root.package_manager;
     let has_packages = compiled.resolved_root.packages.is_some()
         || compiled.resolved_root.package_sources.is_some();
@@ -271,7 +264,7 @@ pub fn run(
         match resolve_backend(declared_pm, discovered) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("Warning: {e}");
+                let _ = writeln!(err, "nuci: warn: {e}");
                 discovered
             }
         }
@@ -279,11 +272,10 @@ pub fn run(
         PkgBackend::try_from(declared_pm.as_str())?
     };
     let packages = compiled.resolved_root.packages.clone().unwrap_or_default();
-    let state_cmd = build_state_command(&packages, backend)?;
+    let state_cmd = cmd::pkg::state(&packages, backend)?;
     let state_output = ssh.exec(target, &state_cmd, None, config)?;
     if config.verbose {
-        eprintln!("-- remote state output --");
-        eprintln!("{state_output}");
+        print_remote_block(config, "-- remote state output", &state_output, err);
     }
     let state_blocks: Vec<&str> = state_output.split(STATE_SEPARATOR).collect();
     let pkg_state = parse_package_state(state_blocks.first().copied().unwrap_or(""));
@@ -301,70 +293,174 @@ pub fn run(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let all_keys: BTreeSet<&String> = remote.keys().chain(desired.keys()).collect();
+    let all_keys: BTreeSet<&String> = remote.keys().chain(desired_map.keys()).collect();
+    // A changed masked value marks the key secret-bearing; a plain value that
+    // contains a secret substring is over-masked, which errs safe.
+    let secret_bearing: BTreeSet<&str> = desired_map
+        .iter()
+        .filter(|(key, value)| masked_desired.get(*key) != Some(*value))
+        .map(|(key, _)| key.as_str())
+        .collect();
 
     let (mut adds, mut dels, mut mods, mut same) = (0u32, 0u32, 0u32, 0u32);
+    let mut ignored = 0u32;
     let mut affected = BTreeSet::new();
 
-    println!("\n\x1b[1;36m=== Configuration Diff ({target}) ===\x1b[0m\n");
+    let _ = writeln!(
+        out,
+        "\n{}\n",
+        style.paint("1;36", format!("=== Configuration Diff ({target}) ==="))
+    );
+    if !config.show_secrets && !secret_bearing.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            style.paint(
+                "90",
+                "Secret values are masked as <secret:name>; pass --show-secrets to print plaintext."
+            )
+        );
+    }
+
+    // Deploy replaces a declared list wholesale and deletes only what `remove`
+    // names or a raw line deletes; anything else on the target survives.
+    let deletes = |key: &str| -> bool {
+        removed_under(key, &removed)
+            || section_root(key).is_some_and(|root| remove_targets.contains(&root))
+            || anonymous_section_type(key)
+                .is_some_and(|(config, ty)| wiped.contains(&format!("{config}.@{ty}")))
+    };
 
     for key in all_keys {
-        match (remote.get(key), desired.get(key)) {
+        if !desired_map.contains_key(key) && !deletes(key) {
+            ignored += 1;
+            continue;
+        }
+        let carries_secret = secret_bearing.contains(key.as_str());
+        match (remote.get(key), desired_map.get(key)) {
             (None, Some(d)) => {
-                println!("\x1b[32m+ {key}={}\x1b[0m", show_val(d));
+                let shown = if config.show_secrets {
+                    d.as_str()
+                } else {
+                    // Identically-shaped roots, so the key is always present; never print `d`.
+                    masked_desired
+                        .get(key)
+                        .map_or("(value hidden)", |s| s.as_str())
+                };
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    style.paint("32", format!("+ {key}={}", show_val(shown)))
+                );
                 adds += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
                 }
             }
             (Some(r), None) => {
-                println!("\x1b[31m- {key}={}\x1b[0m", show_val(r));
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    style.paint("31", format!("- {key}={}", show_val(r)))
+                );
                 dels += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
                 }
             }
             (Some(r), Some(d)) if r != d => {
-                println!("\x1b[31m- {key}={}\x1b[0m", show_val(r));
-                println!("\x1b[32m+ {key}={}\x1b[0m", show_val(d));
+                // A hidden rotated secret is still a change.
                 mods += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
+                }
+                if carries_secret && !config.show_secrets {
+                    // A rotated secret's old value is no longer in the map.
+                    let masked = masked_desired
+                        .get(key)
+                        .map_or("(value hidden)", |s| s.as_str());
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        style.paint(
+                            "33",
+                            format!(
+                                "~ {key}={} (changed; previous value hidden)",
+                                show_val(masked)
+                            )
+                        )
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        style.paint("31", format!("- {key}={}", show_val(r)))
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        style.paint("32", format!("+ {key}={}", show_val(d)))
+                    );
                 }
             }
             _ => same += 1,
         }
     }
 
-    println!(
-        "\n\x1b[1mSummary:\x1b[0m \x1b[32m{adds} to add\x1b[0m, \x1b[31m{dels} to remove\x1b[0m, \x1b[33m{mods} to change\x1b[0m, {same} unchanged."
+    let _ = writeln!(
+        out,
+        "\n{} {}, {}, {}, {same} unchanged.",
+        style.paint("1", "Summary:"),
+        style.paint("32", format!("{adds} to add")),
+        style.paint("31", format!("{dels} to remove")),
+        style.paint("33", format!("{mods} to change")),
     );
+    if ignored > 0 {
+        let _ = writeln!(
+            out,
+            "{}",
+            style.paint(
+                "90",
+                format!("{ignored} key(s) deploy leaves untouched were ignored.")
+            )
+        );
+    }
 
     if !affected.is_empty() {
-        println!("\n\x1b[1;33mAffected services (auto-discovered):\x1b[0m");
+        let _ = writeln!(
+            out,
+            "\n{}",
+            style.paint("1;33", "Affected services (auto-discovered):")
+        );
         for cfg in &affected {
             match service_map.get(cfg) {
-                Some(cmd) => println!("  {cfg} \u{2192} {cmd}"),
-                None => println!("  {cfg} \u{2192} /etc/init.d/{cfg} reload"),
+                Some(cmd) => {
+                    let _ = writeln!(out, "  {cfg} \u{2192} {cmd}");
+                }
+                None => {
+                    let _ = writeln!(out, "  {cfg} \u{2192} /etc/init.d/{cfg} reload");
+                }
             }
         }
     }
 
+    // Secret interpolation never touches `packages`, so this section needs no masking.
     if let Some(packages) = &compiled.resolved_root.packages
         && !packages.is_empty()
     {
-        println!("\n\x1b[1;35m[Packages]\x1b[0m");
+        let _ = writeln!(out, "\n{}", style.paint("1;35", "[Packages]"));
         for spec in packages {
             let action = PackageAction::parse(spec)?;
             let name = action.name();
             let is_installed = pkg_state.get(name).copied().unwrap_or(false);
 
-            match (action.is_remove(), is_installed) {
-                (true, true) => println!("  \x1b[31m- {name}  (To Remove)\x1b[0m"),
-                (true, false) => println!("  \x1b[90m{name}  (Already Absent)\x1b[0m"),
-                (false, true) => println!("  \x1b[90m{spec}  (Installed)\x1b[0m"),
-                (false, false) => println!("  \x1b[32m+ {spec}  (To Install)\x1b[0m"),
-            }
+            let line = match (action.is_remove(), is_installed) {
+                (true, true) => style.paint("31", format!("  - {name}  (To Remove)")),
+                (true, false) => style.paint("90", format!("  {name}  (Already Absent)")),
+                (false, true) => style.paint("90", format!("  {spec}  (Installed)")),
+                (false, false) => style.paint("32", format!("  + {spec}  (To Install)")),
+            };
+            let _ = writeln!(out, "{line}");
         }
     }
 
@@ -383,27 +479,46 @@ pub fn run(
             .iter()
             .filter(|k| !remote_keys.contains(k.as_str()))
             .collect();
-        println!("\n\x1b[1;35m[SSH Keys] ({} desired)\x1b[0m", ssh_keys.len());
+        let _ = writeln!(
+            out,
+            "\n{}",
+            style.paint("1;35", format!("[SSH Keys] ({} desired)", ssh_keys.len()))
+        );
         if missing.is_empty() {
-            println!(
-                "  \x1b[90mAll {} key(s) already synced\x1b[0m",
-                ssh_keys.len()
+            let _ = writeln!(
+                out,
+                "  {}",
+                style.paint(
+                    "90",
+                    format!("All {} key(s) already synced", ssh_keys.len())
+                )
             );
         } else {
-            println!(
-                "  \x1b[32m+ {}/{} key(s) to deploy\x1b[0m",
-                missing.len(),
-                ssh_keys.len()
+            let _ = writeln!(
+                out,
+                "  {}",
+                style.paint(
+                    "32",
+                    format!("+ {}/{} key(s) to deploy", missing.len(), ssh_keys.len())
+                )
             );
         }
     }
 
     if compiled.secrets.contains_key("root_password") {
-        println!("\n\x1b[1;35m[Root Password]\x1b[0m");
+        let _ = writeln!(out, "\n{}", style.paint("1;35", "[Root Password]"));
         if remote_shadow.is_empty() {
-            println!("  \x1b[32mWill be set (target has no root password)\x1b[0m");
+            let _ = writeln!(
+                out,
+                "  {}",
+                style.paint("32", "Will be set (target has no root password)")
+            );
         } else {
-            println!("  \x1b[90mManaged (target root password already set)\x1b[0m");
+            let _ = writeln!(
+                out,
+                "  {}",
+                style.paint("90", "Managed (target root password already set)")
+            );
         }
     }
 
@@ -413,16 +528,440 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::deploy::DeployConfig;
+    use crate::target::desired::val_str;
+
+    struct DiffSsh {
+        uci_show: String,
+    }
+
+    impl SshExec for DiffSsh {
+        fn exec(
+            &self,
+            _target: &str,
+            cmd: &str,
+            _stdin_data: Option<&[u8]>,
+            _config: &DeployConfig,
+        ) -> Result<String, NuciError> {
+            if cmd.contains("command -v apk") {
+                return Ok("opkg\n".into());
+            }
+            if cmd.contains("uci -q show") {
+                return Ok(format!("{}\n{}", self.uci_show, SERVICE_SEPARATOR));
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn wifi_config(key: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            format!(
+                r#"{{"packageManager":"opkg","settings":{{"wireless":{{"default_radio0":{{"_type":"wifi-iface","key":"{key}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn secrets_dir(wifi_pass: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("secrets.json"),
+            format!(r#"{{"wifi_pass":"{wifi_pass}"}}"#),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn diff_config(show_secrets: bool, verbose: bool) -> DeployConfig {
+        DeployConfig {
+            port: 22,
+            identity_file: None,
+            force: false,
+            no_sops: false,
+            show_secrets,
+            require_resolved: false,
+            verbose,
+            watchdog_timeout: 60,
+        }
+    }
+
+    fn run_diff(
+        config_dir: &tempfile::TempDir,
+        secrets: &tempfile::TempDir,
+        remote_key: &str,
+        config: &DeployConfig,
+    ) -> (String, String) {
+        let ssh = DiffSsh {
+            uci_show: format!("wireless.default_radio0.key='{remote_key}'"),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &config_dir.path().join("config.json"),
+            "root@target",
+            config,
+            Some(secrets.path()),
+            &ssh,
+            &mut out,
+            &mut err,
+            false,
+        )
+        .unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn run_with_uci(config_json: &str, uci_show: &str) -> String {
+        run_with_uci_color(config_json, uci_show, false)
+    }
+
+    fn run_with_uci_color(config_json: &str, uci_show: &str, color: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), config_json).unwrap();
+        let ssh = DiffSsh {
+            uci_show: uci_show.to_string(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &dir.path().join("config.json"),
+            "root@target",
+            &diff_config(false, false),
+            None,
+            &ssh,
+            &mut out,
+            &mut err,
+            color,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn color_flag_controls_ansi_escapes() {
+        let config = r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}}}"#;
+        let uci = "network.lan=interface\nnetwork.lan.proto='static'";
+        assert!(run_with_uci_color(config, uci, true).contains("\x1b["));
+        assert!(!run_with_uci_color(config, uci, false).contains("\x1b["));
+    }
+
+    #[test]
+    fn raw_uci_secret_is_masked_in_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"packageManager":"opkg","settings":{"wireless":{"default_radio0":{"_type":"wifi-iface","ssid":"home"}}},"rawUci":["uci set wireless.default_radio0.key='@wifi_pass@'"]}"#,
+        )
+        .unwrap();
+        let secrets = secrets_dir("hunter2");
+        let ssh = DiffSsh {
+            uci_show: "wireless.default_radio0=wifi-iface\nwireless.default_radio0.ssid='home'\nwireless.default_radio0.key='old'".into(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &dir.path().join("config.json"),
+            "root@target",
+            &diff_config(false, false),
+            Some(secrets.path()),
+            &ssh,
+            &mut out,
+            &mut err,
+            false,
+        )
+        .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap()
+        );
+        assert!(
+            report.contains("wireless.default_radio0.key=<secret:wifi_pass>"),
+            "{report}"
+        );
+        assert!(!report.contains("hunter2"), "{report}");
+    }
+
+    #[test]
+    fn remove_target_is_reported_without_touching_its_siblings() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{},"remove":["network.old"]}"#,
+            "network.old=interface\nnetwork.old.disabled='1'\nnetwork.wan=interface",
+        );
+        assert!(report.contains("- network.old=interface"), "{report}");
+        assert!(report.contains("- network.old.disabled=1"), "{report}");
+        assert!(!report.contains("network.wan"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn remove_target_already_gone_reports_nothing() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{},"remove":["network.old"]}"#,
+            "network.wan=interface",
+        );
+        assert!(report.contains("0 to remove"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn raw_uci_only_config_does_not_report_its_named_sections() {
+        // Deploy never discovers a config absent from `settings`, so its sections
+        // survive; only the raw line's own key is a change.
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci set network.lan.proto='x'"]}"#,
+            "network.lan=interface\nnetwork.lan.proto='y'",
+        );
+        assert!(!report.contains("- network.lan=interface"), "{report}");
+        assert!(report.contains("+ network.lan.proto=x"), "{report}");
+    }
+
+    #[test]
+    fn undeclared_named_section_is_not_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}}}"#,
+            "network.lan=interface\nnetwork.lan.proto='static'\nnetwork.wan=interface",
+        );
+        assert!(!report.contains("network.wan"), "{report}");
+        assert!(report.contains("2 unchanged"), "{report}");
+        assert!(
+            report.contains("1 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn declared_list_type_reports_extra_anonymous_sections() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{"rule":[{"_type":"rule","target":"ACCEPT"}]}}}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'\nfirewall.@rule[1]=rule",
+        );
+        assert!(report.contains("- firewall.@rule[1]=rule"), "{report}");
+        assert!(!report.contains("- firewall.@rule[0]"), "{report}");
+    }
+
+    #[test]
+    fn raw_uci_value_change_is_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}},"rawUci":["uci set network.lan.proto='pppoe'"]}"#,
+            "network.lan=interface\nnetwork.lan.proto='static'",
+        );
+        assert!(report.contains("- network.lan.proto=static"), "{report}");
+        assert!(report.contains("+ network.lan.proto=pppoe"), "{report}");
+    }
+
+    #[test]
+    fn undeclared_anonymous_type_is_left_alone() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci set firewall.@rule[0].dest='wan'"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'",
+        );
+        assert!(report.contains("+ firewall.@rule[0].dest=wan"), "{report}");
+        assert!(!report.contains("- firewall.@rule[0]"), "{report}");
+        assert!(!report.contains("@rule[0].target"), "{report}");
+        assert!(
+            report.contains("2 key(s) deploy leaves untouched were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn protected_type_section_removed_by_raw_uci_is_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci delete firewall.@rule[0]"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'",
+        );
+        assert!(report.contains("- firewall.@rule[0]=rule"), "{report}");
+        assert!(
+            report.contains("- firewall.@rule[0].target=ACCEPT"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn declared_anonymous_type_is_compared_even_when_raw_uci_references_it() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{"rule":[{"_type":"rule","target":"ACCEPT"}]}},"rawUci":["uci set firewall.@rule[0].target='DROP'"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'\nfirewall.@rule[1]=rule\nfirewall.@rule[1].target='REJECT'",
+        );
+        assert!(
+            report.contains("+ firewall.@rule[0].target=DROP"),
+            "{report}"
+        );
+        assert!(report.contains("- firewall.@rule[1]"), "{report}");
+    }
+
+    #[test]
+    fn rotated_secret_prints_neither_plaintext_and_counts_one_change() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(false, false),
+        );
+        let report = format!("{out}{err}");
+
+        assert!(
+            report.contains(
+                "~ wireless.default_radio0.key=<secret:wifi_pass> (changed; previous value hidden)"
+            ),
+            "rotated secret must print one masked line, got:\n{report}"
+        );
+        assert!(
+            !report.contains("old-plaintext-key"),
+            "the remote (previous) plaintext must never be printed:\n{report}"
+        );
+        assert!(
+            !report.contains("new-plaintext-key"),
+            "the desired plaintext must never be printed:\n{report}"
+        );
+        assert!(
+            out.contains("1 to change"),
+            "a rotated secret must count as one modification:\n{out}"
+        );
+        assert!(
+            out.contains("--show-secrets"),
+            "the masked header must point at --show-secrets:\n{out}"
+        );
+    }
+
+    #[test]
+    fn show_secrets_prints_both_values() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+        let (out, _) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(true, false),
+        );
+
+        assert!(out.contains("old-plaintext-key"), "{out}");
+        assert!(out.contains("new-plaintext-key"), "{out}");
+        assert!(!out.contains("<secret:wifi_pass>"), "{out}");
+    }
+
+    #[test]
+    fn verbose_remote_dump_is_hidden_unless_show_secrets() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(false, true),
+        );
+        let report = format!("{out}{err}");
+        assert!(
+            !report.contains("old-plaintext-key") && !report.contains("new-plaintext-key"),
+            "the verbose remote dump must not leak a rotated secret:\n{report}"
+        );
+        assert!(
+            err.contains("hidden (--show-secrets to print)"),
+            "the hidden dump must still be announced:\n{err}"
+        );
+
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(true, true),
+        );
+        let report = format!("{out}{err}");
+        assert!(report.contains("old-plaintext-key"), "{report}");
+        assert!(report.contains("new-plaintext-key"), "{report}");
+    }
+
+    #[test]
+    fn unchanged_secret_is_counted_and_printed_as_unchanged() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("same-plaintext-key");
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "same-plaintext-key",
+            &diff_config(false, false),
+        );
+        let report = format!("{out}{err}");
+
+        assert!(!report.contains("same-plaintext-key"), "{report}");
+        assert!(out.contains("0 to change"), "{out}");
+        assert!(out.contains("1 unchanged"), "{out}");
+    }
+
+    #[test]
+    fn non_secret_change_keeps_todays_output() {
+        let config_dir = wifi_config("plain-key");
+        let secrets = secrets_dir("unreferenced");
+        let (out, _) = run_diff(
+            &config_dir,
+            &secrets,
+            "other-key",
+            &diff_config(false, false),
+        );
+
+        assert!(
+            out.contains("- wireless.default_radio0.key=other-key"),
+            "{out}"
+        );
+        assert!(
+            out.contains("+ wireless.default_radio0.key=plain-key"),
+            "{out}"
+        );
+        assert!(out.contains("1 to change"), "{out}");
+    }
+
+    #[test]
+    fn no_sops_keeps_placeholder_in_comparison() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let ssh = DiffSsh {
+            uci_show: "wireless.default_radio0.key='@wifi_pass@'".into(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let config = DeployConfig {
+            no_sops: true,
+            ..diff_config(false, false)
+        };
+        run_with(
+            &config_dir.path().join("config.json"),
+            "root@target",
+            &config,
+            None,
+            &ssh,
+            &mut out,
+            &mut err,
+            false,
+        )
+        .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("0 to change"), "{out}");
+        assert!(out.contains("1 unchanged"), "{out}");
+    }
+
     #[test]
 
-    fn extract_desired_map_indexes_anonymous_sections_per_type() {
+    fn desired_map_indexes_anonymous_sections_per_type() {
         use crate::config::models::{Section, SectionData};
         use indexmap::IndexMap;
         use serde_json::Value;
-        // Heterogeneous list: rule, redirect, rule. Per-type indexing yields
-        // @rule[0], @redirect[0], @rule[1] — NOT @rule[2]. A regression to a
-        // global enumerate() misaligns with the per-type UCI show output and
-        // breaks diff/deploy key matching.
+        // Per-type indexing yields @rule[0], @redirect[0], @rule[1]; a global
+        // enumerate() would produce @rule[2] and misalign with `uci show`.
         let mut sections = IndexMap::new();
         sections.insert(
             "firewall".into(),
@@ -444,7 +983,7 @@ mod tests {
         let mut configs = IndexMap::new();
         configs.insert("firewall".into(), sections);
 
-        let map = extract_desired_map(&configs);
+        let map = desired(&configs, &[]).map;
         assert!(map.contains_key("firewall.@rule[0]"));
         assert!(map.contains_key("firewall.@redirect[0]"));
         assert!(map.contains_key("firewall.@rule[1]"));
@@ -461,6 +1000,36 @@ mod tests {
             map.get("firewall.@redirect[0].dest"),
             Some(&"lan".to_string())
         );
+    }
+
+    #[test]
+    fn desired_map_named_section_shifts_anonymous_index() {
+        use crate::config::models::{Section, SectionData};
+        use indexmap::IndexMap;
+        use serde_json::Value;
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "docker".into(),
+            Section::Named(SectionData {
+                section_type: "zone".into(),
+                options: IndexMap::from([("name".into(), Value::String("docker".into()))]),
+            }),
+        );
+        sections.insert(
+            "zone".into(),
+            Section::List(vec![SectionData {
+                section_type: "zone".into(),
+                options: IndexMap::from([("name".into(), Value::String("lan".into()))]),
+            }]),
+        );
+        let mut configs = IndexMap::new();
+        configs.insert("firewall".into(), sections);
+
+        let map = desired(&configs, &[]).map;
+        assert_eq!(map.get("firewall.docker"), Some(&"zone".to_string()));
+        assert_eq!(map.get("firewall.docker.name"), Some(&"docker".to_string()));
+        assert_eq!(map.get("firewall.@zone[1].name"), Some(&"lan".to_string()));
+        assert!(!map.contains_key("firewall.@zone[0]"));
     }
 
     #[test]
@@ -569,39 +1138,6 @@ mod tests {
     fn parse_services_empty() {
         let map = parse_services("");
         assert!(map.is_empty());
-    }
-
-    #[test]
-    fn build_discovery_command_contains_separator() {
-        let cmd = build_discovery_command(&["network", "wireless"]);
-        assert!(cmd.contains(SERVICE_SEPARATOR));
-        assert!(cmd.contains("uci -q show"));
-        assert!(cmd.contains("config_load"));
-    }
-
-    #[test]
-    fn build_state_command_opkg_probes_packages() {
-        let cmd =
-            build_state_command(&["luci".into(), "tcpdump".into()], PkgBackend::Opkg).unwrap();
-        assert!(cmd.contains("opkg status"));
-        assert!(cmd.contains("luci"));
-        assert!(cmd.contains(STATE_SEPARATOR));
-        assert!(cmd.contains("authorized_keys"));
-        assert!(cmd.contains("/etc/shadow"));
-    }
-
-    #[test]
-    fn build_state_command_apk_probes_packages() {
-        let cmd = build_state_command(&["luci".into()], PkgBackend::Apk).unwrap();
-        assert!(cmd.contains("apk info -e"));
-    }
-
-    #[test]
-    fn build_state_command_probes_removal_without_dash() {
-        let cmd = build_state_command(&["-wpad-basic-mbedtls".into()], PkgBackend::Opkg).unwrap();
-        assert!(cmd.contains("wpad-basic-mbedtls"));
-        assert!(!cmd.contains("opkg status \"-wpad"));
-        assert!(cmd.contains("for p in 'wpad-basic-mbedtls'"));
     }
 
     #[test]

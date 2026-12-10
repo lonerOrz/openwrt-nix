@@ -1,0 +1,11 @@
+{
+  "packageManager": "opkg",
+  "settings": {
+    "nuci_test": {
+      "sections": [
+        { "_type": "thing", "name": "a" },
+        { "_type": "thing", "name": "b" }
+      ]
+    }
+  }
+}

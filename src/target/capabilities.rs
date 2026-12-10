@@ -1,11 +1,9 @@
-//! Runtime discovery of target capabilities.
-//!
-//! The probed package manager wins over the declared JSON field; a mismatch is
-//! reported but does not block the deployment.
+//! Runtime discovery of target capabilities. The probed package manager wins
+//! over the declared JSON field; a mismatch is reported, not fatal.
 
 use crate::config::models::PkgBackend;
 use crate::target::deploy::{DeployConfig, SshExec};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 
 pub(crate) const PKG_MGR_PROBE: &str = "\
 if command -v apk >/dev/null 2>&1; then echo apk; \
@@ -16,23 +14,23 @@ pub fn discover_package_manager(
     ssh: &dyn SshExec,
     target: &str,
     config: &DeployConfig,
-) -> Result<PkgBackend, ConfigError> {
+) -> Result<PkgBackend, NuciError> {
     let out = ssh.exec(target, PKG_MGR_PROBE, None, config)?;
     match out.trim() {
         "apk" => Ok(PkgBackend::Apk),
         "opkg" => Ok(PkgBackend::Opkg),
-        other => Err(ConfigError::Validation(format!(
+        other => Err(NuciError::Validation(format!(
             "Could not detect a supported package manager on target {target} (probe returned: {other})"
         ))),
     }
 }
 
-/// Returns the probed backend, reporting a mismatch with the declared one.
-pub fn resolve_backend(declared: &str, discovered: PkgBackend) -> Result<PkgBackend, ConfigError> {
-    // Validate the declared value first: a typo like "apt" must still be rejected.
+/// Returns the probed backend; a mismatch is an error callers downgrade to the probe.
+pub fn resolve_backend(declared: &str, discovered: PkgBackend) -> Result<PkgBackend, NuciError> {
+    // Validate first, so a typo like "apt" is rejected before any comparison.
     let declared = PkgBackend::try_from(declared)?;
     if declared != discovered {
-        return Err(ConfigError::Validation(format!(
+        return Err(NuciError::Validation(format!(
             "declared package manager '{declared:?}' differs from target's detected '{discovered:?}'; using detected backend"
         )));
     }
@@ -54,7 +52,7 @@ mod tests {
             cmd: &str,
             _stdin_data: Option<&[u8]>,
             _config: &DeployConfig,
-        ) -> Result<String, ConfigError> {
+        ) -> Result<String, NuciError> {
             assert!(
                 cmd.contains("command -v apk"),
                 "capabilities must run the probe"
@@ -69,6 +67,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         }
@@ -119,15 +119,12 @@ mod tests {
 
     #[test]
     fn resolve_rejects_typo_declared_value() {
-        // declared is invalid -> still rejected even though target is fine.
         let err = resolve_backend("apt", PkgBackend::Apk).unwrap_err();
         assert!(format!("{err}").contains("Unsupported package manager: apt"));
     }
 
     #[test]
     fn resolve_mismatch_is_reported_but_probe_wins() {
-        // declared opkg but target is apk: error carries the mismatch, but the
-        // detected backend is what callers should use for execution.
         let err = resolve_backend("opkg", PkgBackend::Apk).unwrap_err();
         assert!(format!("{err}").contains("differs from target"));
     }

@@ -3,22 +3,20 @@ use super::session::{
 };
 use nuci::target::deploy::{self, DeployConfig, RealSsh};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 
-// Safety Invariant: DOCKER_HOST is set once per process for the test harness.
-// Rootless Podman's API socket lives under the user's runtime dir, not /run/podman/podman.sock.
 pub struct Target {
     pub role: String,
     pub host: String,
     pub port: u16,
     pub name: String,
     pub _container: Option<testcontainers::ContainerAsync<testcontainers::GenericImage>>,
-    /// Serializes mutating access so concurrent tests cannot clobber the shared
-    /// singleton paths (`/tmp/deploy.sh`, the rollback backup, `reload_config`).
+    /// Deploy writes singleton paths on the target (`/tmp/deploy.sh`, the
+    /// rollback backup, `reload_config`), so mutating access is serialized.
     pub lock: std::sync::Mutex<()>,
 }
 
@@ -26,7 +24,6 @@ impl Target {
     pub async fn new(role: &str) -> Option<Self> {
         let engine = std::env::var("CONTAINER_ENGINE").unwrap_or_else(|_| "podman".to_string());
 
-        // Resolution priority: explicit DOCKER_HOST > rootless > rootful fallback.
         let docker_host = if std::env::var("DOCKER_HOST").is_ok() {
             std::env::var("DOCKER_HOST").unwrap()
         } else if engine == "podman" {
@@ -46,16 +43,15 @@ impl Target {
             }
         }
 
-        let image_name = match role {
-            "opkg" => "openwrt-test-opkg-env",
-            "apk" => "openwrt-test-apk-env",
-            "agent" => "openwrt-agent-test-env",
-            _ => panic!("unknown role: {role}"),
-        };
+        let image = super::images::for_role(role).unwrap_or_else(|| panic!("unknown role: {role}"));
 
-        if !ensure_image(&engine, image_name, role) {
-            panic!("FATAL: Failed to build or inspect container image '{image_name}' via {engine}");
+        if !super::images::ensure(image) {
+            panic!(
+                "FATAL: image '{}' is missing or stale after a rebuild attempt via {engine}",
+                image.name
+            );
         }
+        let image_name = image.name;
 
         let name = format!("nuci-{role}-{}", uuid::Uuid::new_v4());
         let image = testcontainers::GenericImage::new(image_name, "latest")
@@ -93,8 +89,6 @@ impl Target {
         })
     }
 
-    /// Serialize a closure against this container's lock; concurrent deploys
-    /// would corrupt the singleton paths.
     pub(crate) fn guarded<T>(&self, f: impl FnOnce() -> T) -> T {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
@@ -133,32 +127,6 @@ impl Target {
 
     pub fn uci_exists(&self, path: &str) -> bool {
         self.sh_ok(&format!("uci get {path}"))
-    }
-
-    #[allow(dead_code)]
-    pub fn ssh_cmd(&self, cmd: &str) -> String {
-        let output = Command::new("ssh")
-            .args([
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "LogLevel=ERROR",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-p",
-                &self.port.to_string(),
-                "-i",
-                ssh_key_path().to_str().unwrap(),
-                &format!("root@{}", self.host),
-                cmd,
-            ])
-            .output()
-            .expect("failed to run ssh");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     pub fn ssh_ok(&self, cmd: &str) -> bool {
@@ -208,12 +176,14 @@ impl Target {
             identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
             force: true,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 10,
             verbose: false,
         };
         let target = format!("root@{}", self.host);
 
-        // Safety Invariant: Single-threaded scope setting for SOPS age key file during container deploy.
+        // `set_var` is thread-unsafe; safe here because every caller holds the lock.
         unsafe {
             std::env::set_var("SOPS_AGE_KEY_FILE", sops_key_file().to_str().unwrap());
         }
@@ -221,8 +191,7 @@ impl Target {
             .expect("nuci deploy failed during integration test");
     }
 
-    /// Lock-free deploy+restore primitive; wrap it in the mutex to keep a
-    /// neighbouring test's deferred reload from contaminating shared state.
+    /// Lock-free; the caller must already hold the lock.
     pub(crate) fn reset_uci_state_inner(&self) {
         let json = if self.role == "opkg" {
             opkg_reset_json_path()
@@ -256,9 +225,8 @@ fn detect_engine() -> &'static str {
     })
 }
 
-// Container Rootfs Limitation: OpenWrt rootfs containers do not run procd as PID 1,
-// requiring a mocked /sbin/reload_config that directly reloads init.d scripts without
-// severing dropbear SSH.
+// OpenWrt rootfs containers do not run procd as PID 1, so /sbin/reload_config
+// is mocked to reload init.d scripts directly and never restart dropbear.
 const RELOAD_CONFIG_ORIGINAL: &str = "#!/bin/sh\n\
      for s in /etc/init.d/*; do\n\
      case \"$s\" in\n\
@@ -269,44 +237,11 @@ const RELOAD_CONFIG_ORIGINAL: &str = "#!/bin/sh\n\
      exit 0\n";
 
 fn restore_reload_config(target: &Target) {
-    // Called from inside `Target::guarded` (reset_uci_state), so use the
-    // lock-free inner exec to avoid re-acquiring the non-reentrant mutex.
+    // Runs under `Target::guarded`; use the inner exec, the mutex is not reentrant.
     target.sh_inner(&format!(
         "cat > /sbin/reload_config <<'EOF'\n{}\nEOF\nchmod +x /sbin/reload_config",
         RELOAD_CONFIG_ORIGINAL
     ));
-}
-
-fn ensure_image(engine: &str, image_name: &str, role: &str) -> bool {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exists = Command::new(engine)
-        .args(["image", "inspect", image_name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if exists {
-        return true;
-    }
-
-    let containerfile = match role {
-        "opkg" => "tests/integration/containerfiles/Containerfile.opkg",
-        "apk" => "tests/integration/containerfiles/Containerfile.apk",
-        "agent" => "tests/integration/containerfiles/Containerfile.agent-test",
-        _ => return false,
-    };
-    Command::new(engine)
-        .args([
-            "build",
-            "-q",
-            "-t",
-            image_name,
-            "-f",
-            manifest_dir.join(containerfile).to_str().unwrap(),
-            manifest_dir.to_str().unwrap(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 async fn inject_ssh_key(engine: &str, name: &str, ssh_key: &Path) {

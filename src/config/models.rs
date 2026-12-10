@@ -1,9 +1,10 @@
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(default = "default_package_manager", rename = "packageManager")]
     pub package_manager: String,
@@ -17,8 +18,17 @@ pub struct Root {
     pub secrets: Option<SopsConfig>,
     #[serde(default, rename = "rawUci")]
     pub raw_uci: Option<Vec<String>>,
+    /// Named sections to delete, as `config.section`; the guard makes it idempotent.
+    #[serde(default, rename = "remove")]
+    pub remove: Option<Vec<String>>,
+    /// Init scripts to restart after the config is applied.
+    #[serde(default, rename = "restartServices")]
+    pub restart_services: Option<Vec<String>>,
+    /// Secret key holding the root password; defaults to `root_password`.
+    #[serde(default, rename = "rootPasswordSecret")]
+    pub root_password_secret: Option<String>,
     #[serde(default, rename = "files")]
-    pub files: Option<Vec<File>>,
+    pub files: Option<Vec<FileSpec>>,
 }
 
 /// Names only: option values hold interpolated secret plaintext.
@@ -79,7 +89,7 @@ impl std::fmt::Debug for SettingsDebug<'_> {
 }
 
 impl std::fmt::Debug for Root {
-    /// Redacting Debug: the struct holds secret-bearing data (keys, rawUci, URLs, values).
+    /// Redacting Debug: keys, rawUci, URLs and interpolated values must not leak.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Root")
             .field("package_manager", &self.package_manager)
@@ -108,6 +118,9 @@ impl std::fmt::Debug for Root {
                     .as_ref()
                     .map(|r| format!("<{} redacted>", r.len())),
             )
+            .field("remove", &self.remove)
+            .field("restart_services", &self.restart_services)
+            .field("root_password_secret", &self.root_password_secret)
             .field(
                 "files",
                 &self
@@ -119,13 +132,15 @@ impl std::fmt::Debug for Root {
     }
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SopsConfig {
     #[serde(default)]
     pub sops: Option<SopsFiles>,
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SopsFiles {
     #[serde(default)]
     pub files: Vec<String>,
@@ -142,13 +157,13 @@ pub enum PkgBackend {
 }
 
 impl TryFrom<&str> for PkgBackend {
-    type Error = ConfigError;
+    type Error = NuciError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "apk" => Ok(Self::Apk),
             "opkg" => Ok(Self::Opkg),
-            _ => Err(ConfigError::Validation(format!(
+            _ => Err(NuciError::Validation(format!(
                 "Unsupported package manager: {value}"
             ))),
         }
@@ -156,7 +171,8 @@ impl TryFrom<&str> for PkgBackend {
 }
 
 /// Redacting Debug: feed URLs can embed HTTP basic credentials.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PackageSources {
     /// Opkg feeds, written to `/etc/opkg/customfeeds.conf` on opkg targets.
     #[serde(rename = "opkgFeeds", default)]
@@ -196,7 +212,7 @@ impl PackageSources {
     }
 }
 /// Holds option values, which carry plaintext credentials after interpolation.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct SectionData {
     #[serde(rename = "_type")]
     pub section_type: String,
@@ -214,11 +230,34 @@ impl std::fmt::Debug for SectionData {
 }
 
 /// Redacting Debug: the inner options hold interpolated secret plaintext.
-#[derive(Deserialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 pub enum Section {
     List(Vec<SectionData>),
     Named(SectionData),
+}
+
+impl<'de> Deserialize<'de> for Section {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Section;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a section object with `_type`, or an array of such objects")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Section, A::Error> {
+                SectionData::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Section::Named)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Section, A::Error> {
+                Vec::<SectionData>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(Section::List)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 impl std::fmt::Debug for Section {
@@ -234,24 +273,74 @@ impl std::fmt::Debug for Section {
 }
 
 /// Redacting Debug: `content` is the full file body and may be a secret.
-#[derive(Deserialize)]
-pub struct File {
+#[derive(Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FileSpec {
     pub path: String,
-    #[serde(default, deserialize_with = "deserialize_file_content")]
+    /// Local path read into `content` before validation; binary is base64-encoded.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
     pub content: FileContent,
     #[serde(default)]
     pub executable: bool,
     #[serde(default)]
     pub checksum: Option<String>,
+    /// Octal, e.g. `"0600"`; [`FileOp::mode_bits`] supplies the default.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
-impl std::fmt::Debug for File {
+impl std::fmt::Debug for FileSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("File")
+        f.debug_struct("FileSpec")
             .field("path", &self.path)
+            .field("source", &self.source)
             .field("content", &self.content)
             .field("executable", &self.executable)
             .field("checksum", &self.checksum)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// A `files` entry with its body resolved; renderable as-is.
+#[derive(Clone)]
+pub struct FileOp {
+    pub path: String,
+    pub body: FileContent,
+    /// Explicit bits; the default depends on `secret_bearing`.
+    pub mode: Option<u32>,
+    pub executable: bool,
+    pub checksum: Option<String>,
+    /// Wipe `path` before writing the children of an expanded directory.
+    pub replace: bool,
+    /// Interpolation replaced part of the body, so the default mode is 0600.
+    pub secret_bearing: bool,
+}
+
+impl FileOp {
+    pub fn mode_bits(&self) -> u32 {
+        self.mode.unwrap_or(if self.secret_bearing {
+            0o600
+        } else if self.executable {
+            0o755
+        } else {
+            0o644
+        })
+    }
+}
+
+impl std::fmt::Debug for FileOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileOp")
+            .field("path", &self.path)
+            .field("body", &self.body)
+            .field("mode", &self.mode)
+            .field("executable", &self.executable)
+            .field("checksum", &self.checksum)
+            .field("replace", &self.replace)
+            .field("secret_bearing", &self.secret_bearing)
             .finish()
     }
 }
@@ -292,19 +381,43 @@ impl FileContent {
     }
 }
 
-fn deserialize_file_content<'de, D>(d: D) -> Result<FileContent, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Raw {
-        Text(String),
-        Binary { base64: String },
-    }
-    match Raw::deserialize(d)? {
-        Raw::Text(s) => Ok(FileContent::Text(s)),
-        Raw::Binary { base64 } => Ok(FileContent::Base64(base64)),
+impl<'de> Deserialize<'de> for FileContent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = FileContent;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or an object with a single `base64` key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<FileContent, E> {
+                Ok(FileContent::Text(v.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<FileContent, E> {
+                Ok(FileContent::Text(v))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<FileContent, A::Error> {
+                let mut base64: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "base64" {
+                        return Err(serde::de::Error::unknown_field(&key, &["base64"]));
+                    }
+                    if base64.is_some() {
+                        return Err(serde::de::Error::duplicate_field("base64"));
+                    }
+                    base64 = Some(map.next_value()?);
+                }
+                let base64 = base64.ok_or_else(|| serde::de::Error::missing_field("base64"))?;
+                Ok(FileContent::Base64(base64))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -332,8 +445,6 @@ mod tests {
 
     #[test]
     fn root_debug_redacts_secrets() {
-        // Root Debug must never leak secret-bearing payloads (ssh keys, rawUci
-        // commands, file contents, or interpolated values).
         let mut settings = IndexMap::new();
         let mut sec = IndexMap::new();
         sec.insert(
@@ -355,11 +466,16 @@ mod tests {
             ssh_keys: vec!["ssh-ed25519 AAAASECRETPUBLICKEY user@host".into()],
             secrets: None,
             raw_uci: Some(vec!["uci set network.lan.key='ANOTHER_SECRET'".into()]),
-            files: Some(vec![File {
+            remove: None,
+            restart_services: None,
+            root_password_secret: None,
+            files: Some(vec![FileSpec {
                 path: "/etc/secret.conf".into(),
+                source: None,
                 content: FileContent::Text("LEAKED_FILE_BODY".into()),
                 executable: false,
                 checksum: None,
+                mode: None,
             }]),
         };
 
@@ -367,14 +483,12 @@ mod tests {
         // Structure is visible: config, section and option names.
         assert!(dbg.contains("package_manager: \"opkg\""), "got: {dbg}");
         assert!(dbg.contains("network { lan { password } }"), "got: {dbg}");
-        // Payload carriers are redacted.
         assert!(dbg.contains("ssh_keys: <1 redacted>"), "got: {dbg}");
         assert!(
             dbg.contains("raw_uci: Some(\"<1 redacted>\")"),
             "got: {dbg}"
         );
         assert!(dbg.contains("files: Some(\"<1 redacted>\")"), "got: {dbg}");
-        // Payloads are NOT.
         assert!(
             !dbg.contains("SUPER_SECRET_PASSWORD"),
             "settings value leaked: {dbg}"
@@ -392,9 +506,8 @@ mod tests {
 
     #[test]
     fn inner_type_debug_redacts_secret_payloads() {
-        // The secret-bearing inner types must redact their own Debug, because
-        // `Root`/`CompiledConfig` redaction only protects the top level — a stray
-        // `dbg!(section)` / `dbg!(file)` must not dump plaintext either.
+        // Root's Debug protects only the top level; a stray `dbg!(section)` must
+        // not dump plaintext either, so each inner type redacts its own.
         let section = Section::Named(SectionData {
             section_type: "interface".into(),
             options: IndexMap::from([
@@ -412,11 +525,13 @@ mod tests {
             "section option value leaked: {section_dbg}"
         );
 
-        let file = File {
+        let file = FileSpec {
             path: "/etc/secret.conf".into(),
+            source: None,
             content: FileContent::Text("LEAKED_BODY".into()),
             executable: true,
             checksum: Some("abc123".into()),
+            mode: None,
         };
         let file_dbg = format!("{file:?}");
         assert!(
@@ -429,7 +544,6 @@ mod tests {
             "file content leaked: {file_dbg}"
         );
 
-        // Base64 variant redacts the encoded bytes too.
         let b64_payload = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
         let b64_dbg = format!("{:?}", FileContent::Base64(b64_payload.into()));
         assert!(
@@ -441,7 +555,6 @@ mod tests {
             "base64 payload leaked: {b64_dbg}"
         );
 
-        // PackageSources redacts feed/repo URLs (which may embed credentials).
         let sources = PackageSources {
             opkg_feeds: Some(vec!["src/gz custom https://user:pass@host/feed".into()]),
             apk_repositories: Some(vec!["https://user:pw@repo.example/".into()]),
@@ -457,5 +570,115 @@ mod tests {
             !sources_dbg.contains("user:pass"),
             "feed URL credentials leaked: {sources_dbg}"
         );
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_key() {
+        let err = serde_json::from_str::<Root>(r#"{"settings":{},"sshkeys":[]}"#).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown field"), "got: {msg}");
+        assert!(msg.contains("sshkeys"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_unknown_file_key() {
+        let err =
+            serde_json::from_str::<FileSpec>(r#"{"path":"/x","exectuable":true}"#).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown field"), "got: {msg}");
+        assert!(msg.contains("exectuable"), "got: {msg}");
+    }
+
+    #[test]
+    fn missing_section_type_names_the_field() {
+        let err =
+            serde_json::from_str::<Root>(r#"{"settings":{"network":{"lan":{"proto":"static"}}}}"#)
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("_type"), "got: {msg}");
+        assert!(!msg.contains("did not match any variant"), "got: {msg}");
+    }
+
+    #[test]
+    fn typoed_section_type_is_a_missing_field() {
+        let err = serde_json::from_str::<Root>(
+            r#"{"settings":{"network":{"lan":{"_Type":"interface"}}}}"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("_type"), "got: {msg}");
+        assert!(!msg.contains("did not match any variant"), "got: {msg}");
+    }
+
+    #[test]
+    fn file_content_rejects_unknown_key() {
+        let err = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":{"b64":"AAAA"}}"#)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("base64"), "got: {msg}");
+    }
+
+    #[test]
+    fn file_content_base64_object() {
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":{"base64":"AAAA"}}"#)
+            .unwrap();
+        assert_eq!(file.content, FileContent::Base64("AAAA".into()));
+    }
+
+    #[test]
+    fn file_mode_deserializes() {
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","mode":"0600"}"#).unwrap();
+        assert_eq!(file.mode.as_deref(), Some("0600"));
+
+        let plain = serde_json::from_str::<FileSpec>(r#"{"path":"/x"}"#).unwrap();
+        assert_eq!(plain.mode, None);
+    }
+
+    #[test]
+    fn file_op_mode_bits_defaults() {
+        fn op(mode: Option<u32>, executable: bool, secret_bearing: bool) -> FileOp {
+            FileOp {
+                path: "/x".into(),
+                body: FileContent::Text(String::new()),
+                mode,
+                executable,
+                checksum: None,
+                replace: false,
+                secret_bearing,
+            }
+        }
+        assert_eq!(op(Some(0o640), false, false).mode_bits(), 0o640);
+        assert_eq!(op(None, false, true).mode_bits(), 0o600);
+        assert_eq!(op(None, true, false).mode_bits(), 0o755);
+        assert_eq!(op(None, false, false).mode_bits(), 0o644);
+    }
+
+    #[test]
+    fn file_content_plain_string() {
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":"hi"}"#).unwrap();
+        assert_eq!(file.content, FileContent::Text("hi".into()));
+    }
+
+    #[test]
+    fn section_variants_parse() {
+        let root = serde_json::from_str::<Root>(
+            r#"{"settings":{"network":{
+                "lan":{"_type":"interface","proto":"static"},
+                "addr":[{"_type":"ip"},{"_type":"route"}]
+            }}}"#,
+        )
+        .unwrap();
+        let sections = &root.settings["network"];
+        match &sections["lan"] {
+            Section::Named(data) => assert_eq!(data.section_type, "interface"),
+            other => panic!("expected named section, got {other:?}"),
+        }
+        match &sections["addr"] {
+            Section::List(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1].section_type, "route");
+            }
+            other => panic!("expected list section, got {other:?}"),
+        }
     }
 }

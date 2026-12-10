@@ -1,6 +1,6 @@
-use crate::config::models::{Root, Section};
+use crate::config::models::{FileContent, FileSpec, Root, Section};
 use crate::config::package::{PackageAction, RemotePath};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use serde_json::Value;
 use std::path::Path;
 
@@ -18,48 +18,28 @@ pub(crate) fn is_valid_config_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
-fn is_valid_uci_type(s: &str) -> bool {
+pub(crate) fn is_valid_uci_type(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Reject option values that UCI cannot represent, or that our transport would
-/// silently corrupt.
-///
-/// Measured against `uci` 23.05.5 (OpenWrt 23.05) and `uci` 25.12.02 (25.12),
-/// which behave identically:
-///
-/// - NUL (0x00): the shell transport deletes it, landing a silent wrong value
-///   with exit 0 — `set -e` cannot catch it.
-/// - 0x01-0x08, 0x0B, 0x0C, 0x0E-0x1F: UCI rejects them ("uci: Parse error").
-/// - newline (0x0A): UCI accepts it, but the generator emits one option per
-///   line, so it splits one command into two and the deploy still reports success.
-///
-/// Everything else round-trips: space, tab, DEL, UTF-8, and the shell-significant
-/// characters backslash, quotes, dollar, semicolon, hash and equals.
-fn validate_uci_value_chars(value: &str, where_: &str) -> Result<(), ConfigError> {
+/// Reject values UCI cannot represent or our transport would corrupt: NUL is
+/// dropped by the shell (exit 0), C0 controls are rejected by `uci`, and a
+/// newline splits the one-option-per-line buffer; `uci` 23.05.5/25.12.02 agree.
+fn validate_uci_value_chars(value: &str, where_: &str) -> Result<(), NuciError> {
     let bad = value.chars().find(|c| {
         let c = *c as u32;
-        // NUL (0x00) plus the C0 control range, minus tab (0x09) which UCI
-        // stores and round-trips correctly.
-        //
-        // Newline (0x0A) is included even though UCI itself accepts it: we
-        // emit each option as one line of a command buffer that is later split
-        // on newlines, so an embedded newline splits one command into two and
-        // the second half lands as a corrupted value (`a\nb` -> `a\nuci b`)
-        // while the deploy still reports success.
+        // C0 controls, minus tab (0x09), which UCI stores and round-trips.
         (c < 0x20 && c != 0x09) || c == 0x00
     });
     if let Some(bad) = bad {
-        return Err(super::super::utils::error::ConfigError::Validation(
-            format!(
-                "{where_} contains a character that cannot be stored reliably (U+{:04X}); \
+        return Err(super::super::utils::error::NuciError::Validation(format!(
+            "{where_} contains a character that cannot be stored reliably (U+{:04X}); \
              NUL bytes are silently dropped by the shell, other control characters \
              are rejected by uci, and a newline would split the command",
-                bad as u32
-            ),
-        ));
+            bad as u32
+        )));
     }
     Ok(())
 }
@@ -68,56 +48,63 @@ fn validate_section_options(
     options: &indexmap::IndexMap<String, Value>,
     config_name: &str,
     section_path: &str,
-) -> Result<(), super::super::utils::error::ConfigError> {
+) -> Result<(), super::super::utils::error::NuciError> {
     for (opt_name, opt_val) in options {
         if !is_valid_uci_identifier(opt_name) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "Invalid option '{opt_name}' in {config_name}.{section_path}: only [a-zA-Z0-9_] allowed"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "Invalid option '{opt_name}' in {config_name}.{section_path}: only [a-zA-Z0-9_] allowed"
+            )));
         }
         if matches!(opt_val, Value::Null) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!("{config_name}.{section_path}.{opt_name} has null value"),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} has null value"
+            )));
         }
         if matches!(opt_val, Value::Object(_)) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "{config_name}.{section_path}.{opt_name} is an object; UCI option values must be a scalar or a list of scalars"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} is an object; UCI option values must be a scalar or a list of scalars"
+            )));
+        }
+        // UCI has no float type; the renderer would fail after validation passed.
+        if let Value::Number(n) = opt_val
+            && n.as_i64().is_none()
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "{config_name}.{section_path}.{opt_name} is {n}; UCI option values must be a string, an integer, or a boolean"
+            )));
         }
         if let Value::String(s) = opt_val {
             if s.is_empty() {
-                eprintln!(
-                    "Warning: {config_name}.{section_path}.{opt_name} is empty string — UCI treats '' as unset. Consider omitting it."
-                );
+                crate::utils::log::warn(format!(
+                    "{config_name}.{section_path}.{opt_name} is an empty string; uci treats '' as unset"
+                ));
             }
             validate_uci_value_chars(s, &format!("{config_name}.{section_path}.{opt_name}"))?;
         }
         if let Value::Array(items) = opt_val {
-            if items.iter().any(|v| matches!(v, Value::Object(_))) {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "{config_name}.{section_path}.{opt_name} contains a nested object; UCI list values must be scalars"
-                    ),
-                ));
-            }
-            if items.iter().any(|v| matches!(v, Value::Null)) {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
-                    ),
-                ));
-            }
             for (i, item) in items.iter().enumerate() {
-                if let Value::String(s) = item {
-                    validate_uci_value_chars(
+                match item {
+                    Value::String(s) => validate_uci_value_chars(
                         s,
                         &format!("{config_name}.{section_path}.{opt_name}[{i}]"),
-                    )?;
+                    )?,
+                    Value::Number(n) if n.as_i64().is_some() => {}
+                    Value::Bool(_) => {}
+                    Value::Number(n) => {
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name}[{i}] is {n}; UCI list values must be a string, an integer, or a boolean"
+                        )));
+                    }
+                    Value::Null => {
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
+                        )));
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "{config_name}.{section_path}.{opt_name} contains a nested value; UCI list values must be scalars"
+                        )));
+                    }
                 }
             }
         }
@@ -125,31 +112,25 @@ fn validate_section_options(
     Ok(())
 }
 
-/// Validate the `rawUci` escape hatch on the final text of every line.
-///
-/// rawUci lines are emitted verbatim into the deploy script, so shell
-/// metacharacters can chain, substitute or redirect commands. Called twice on
-/// purpose: once on the raw config and again after secret interpolation, since
-/// an interpolated secret can introduce metacharacters.
-pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError> {
+/// Validate the `rawUci` escape hatch: lines are emitted verbatim into the deploy
+/// script, so they must be a metacharacter-free `uci` command. Called again after
+/// secret interpolation, since an interpolated secret can introduce metacharacters.
+pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), NuciError> {
     let Some(raw) = raw else {
         return Ok(());
     };
     for (i, line) in raw.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return Err(ConfigError::Validation(format!("rawUci[{i}] is empty")));
+            return Err(NuciError::Validation(format!("rawUci[{i}] is empty")));
         }
         if !trimmed.starts_with("uci ") {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "rawUci[{i}] must be a 'uci' command, got: {trimmed}"
             )));
         }
-        // Reject any Shell metacharacter so a single "command" cannot chain,
-        // substitute, or redirect (newline/`;`, `$()`, backtick, `&`, `|`,
-        // `<`, `>`). This closes the injection gap.
         if has_shell_metacharacter(trimmed) {
-            return Err(ConfigError::Validation(format!(
+            return Err(NuciError::Validation(format!(
                 "rawUci[{i}] contains a shell metacharacter: {trimmed}"
             )));
         }
@@ -157,37 +138,31 @@ pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError
     Ok(())
 }
 
-pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::error::ConfigError> {
+pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::error::NuciError> {
     for (config_name, sections) in &root.settings {
         if !is_valid_config_name(config_name) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "Invalid config name '{config_name}': must start with a letter and contain only [a-zA-Z0-9_-]"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "Invalid config name '{config_name}': must start with a letter and contain only [a-zA-Z0-9_-]"
+            )));
         }
 
         for (section_name, section) in sections {
             match section {
                 Section::List(arr) => {
                     if arr.is_empty() {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To remove a section, omit it from your Nix configuration."
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Empty list section '{section_name}' in config '{config_name}' is not supported: its UCI type cannot be determined. To delete a section, list it in `uci.remove`."
+                        )));
                     }
                     if !is_valid_uci_type(section_name) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid list identifier '{section_name}' in config '{config_name}': only [a-zA-Z0-9_-] allowed"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid list identifier '{section_name}' in config '{config_name}': only [a-zA-Z0-9_-] allowed"
+                        )));
                     }
 
                     for (idx, item) in arr.iter().enumerate() {
                         if !is_valid_uci_type(&item.section_type) {
-                            return Err(super::super::utils::error::ConfigError::Validation(
+                            return Err(super::super::utils::error::NuciError::Validation(
                                 format!(
                                     "Invalid type '{}' in {config_name}.@{section_name}[{idx}]",
                                     item.section_type
@@ -200,19 +175,15 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                 }
                 Section::Named(section) => {
                     if !is_valid_uci_identifier(section_name) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid section '{section_name}' in config '{config_name}': only [a-zA-Z0-9_] allowed (no digits at start)"
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid section '{section_name}' in config '{config_name}': only [a-zA-Z0-9_] allowed (no digits at start)"
+                        )));
                     }
                     if !is_valid_uci_type(&section.section_type) {
-                        return Err(super::super::utils::error::ConfigError::Validation(
-                            format!(
-                                "Invalid type '{}' in {config_name}.{section_name}",
-                                section.section_type
-                            ),
-                        ));
+                        return Err(super::super::utils::error::NuciError::Validation(format!(
+                            "Invalid type '{}' in {config_name}.{section_name}",
+                            section.section_type
+                        )));
                     }
                     validate_section_options(&section.options, config_name, section_name)?;
                 }
@@ -222,30 +193,8 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 
     validate_raw_uci(root.raw_uci.as_deref())?;
 
-    if let Some(files) = &root.files {
-        for (i, file) in files.iter().enumerate() {
-            let path = &file.path;
-            if !path.starts_with('/') {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!("files[{i}].path must be absolute, got: {path}"),
-                ));
-            }
-            if std::path::Path::new(path)
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!("files[{i}].path must not contain '..': {path}"),
-                ));
-            }
-            // Empty content allowed: writes a zero-byte file.
-        }
-    }
-
     if let Some(packages) = &root.packages {
         for spec in packages {
-            // Validates the package name charset at the boundary; a lone `-`
-            // or a shell-payload name is a config error, never passed through.
             PackageAction::parse(spec)?;
         }
     }
@@ -258,7 +207,7 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| {
-                    super::super::utils::error::ConfigError::Validation(format!(
+                    super::super::utils::error::NuciError::Validation(format!(
                         "package_sources.local_packages[{i}] must be a file path: {p}"
                     ))
                 })?;
@@ -268,34 +217,107 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 
     for key in &root.ssh_keys {
         if !is_valid_authorized_key(key) {
-            return Err(super::super::utils::error::ConfigError::Validation(
-                format!(
-                    "sshKeys entry is not a valid authorized_keys line (must be a single line, no shell metacharacters): {key}"
-                ),
-            ));
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "sshKeys entry is not a valid authorized_keys line (must be a single line, no shell metacharacters): {key}"
+            )));
         }
     }
 
-    if let Some(files) = &root.files {
-        for (i, file) in files.iter().enumerate() {
-            if let Some(sum) = &file.checksum
-                && !is_valid_sha256(sum)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
-                    ),
-                ));
+    if let Some(services) = &root.restart_services {
+        for (i, name) in services.iter().enumerate() {
+            if !is_valid_config_name(name) {
+                return Err(super::super::utils::error::NuciError::Validation(format!(
+                    "restartServices[{i}] must be an init script name ([a-zA-Z0-9_-]), got: {name}"
+                )));
             }
+        }
+    }
+
+    if let Some(key) = &root.root_password_secret
+        && (key.is_empty() || key.chars().any(char::is_whitespace))
+    {
+        return Err(super::super::utils::error::NuciError::Validation(format!(
+            "rootPasswordSecret must be a non-empty secret key without whitespace, got: {key:?}"
+        )));
+    }
+
+    validate_remove(root)?;
+    Ok(())
+}
+
+/// Only named sections qualify: an anonymous one has no stable identity to delete by.
+/// Runs before `source` is read: a directory `source` replaces its target, so
+/// the path checks apply to it too.
+pub(crate) fn validate_files(
+    files: &[FileSpec],
+) -> Result<(), super::super::utils::error::NuciError> {
+    for (i, file) in files.iter().enumerate() {
+        let path = &file.path;
+        if !path.starts_with('/') {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].path must be absolute, got: {path}"
+            )));
+        }
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].path must not contain '..': {path}"
+            )));
+        }
+        if let Some(sum) = &file.checksum
+            && !is_valid_sha256(sum)
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
+            )));
+        }
+        if let Some(mode) = &file.mode
+            && !is_valid_file_mode(mode)
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"
+            )));
+        }
+        if let FileContent::Base64(payload) = &file.content
+            && !is_valid_base64(payload)
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
+            )));
         }
     }
     Ok(())
 }
 
-/// Reject strings that could break out of a single Shell argument/command line.
-///
-/// rawUci lines are written verbatim, so a newline, `;`, `&`, `|`, backtick,
-/// `$`, `(`, `)`, `<`, `>` would inject Shell syntax.
+fn validate_remove(root: &Root) -> Result<(), super::super::utils::error::NuciError> {
+    for (i, entry) in root.remove.iter().flatten().enumerate() {
+        let Some((config, section)) = entry.split_once('.') else {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] must be 'config.section', got: {entry}"
+            )));
+        };
+        if !is_valid_config_name(config) || !is_valid_uci_identifier(section) {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] must name a named section as 'config.section' \
+                 (config [a-zA-Z0-9_-], section [a-zA-Z0-9_]), got: {entry}"
+            )));
+        }
+        if root
+            .settings
+            .get(config)
+            .is_some_and(|sections| sections.contains_key(section))
+        {
+            return Err(super::super::utils::error::NuciError::Validation(format!(
+                "remove[{i}] deletes '{entry}', which settings also declares"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A rawUci line is written verbatim, so Shell syntax must not appear in it.
 fn has_shell_metacharacter(s: &str) -> bool {
     s.contains(['\n', '\r', ';', '&', '|', '`', '$', '(', ')', '<', '>'])
 }
@@ -310,6 +332,35 @@ fn is_valid_authorized_key(line: &str) -> bool {
         return false;
     }
     line.split_whitespace().count() >= 2
+}
+
+/// Octal permission bits, e.g. `"0600"`.
+fn is_valid_file_mode(mode: &str) -> bool {
+    !mode.is_empty()
+        && mode.len() <= 4
+        && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && u32::from_str_radix(mode, 8).is_ok_and(|bits| bits <= 0o7777)
+}
+
+/// Standard base64 with padding; whitespace is ignored the way `base64 -d` does.
+fn is_valid_base64(payload: &str) -> bool {
+    let compact: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return true;
+    }
+    if !compact.len().is_multiple_of(4) {
+        return false;
+    }
+    let pad = compact.iter().rev().take_while(|b| **b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    compact[..compact.len() - pad]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
 /// SHA-256 digest: exactly 64 hex digits (case-insensitive), per NIST FIPS 180-4.
@@ -332,6 +383,9 @@ mod tests {
             ssh_keys: vec![],
             secrets: None,
             raw_uci: None,
+            remove: None,
+            restart_services: None,
+            root_password_secret: None,
             files: None,
         }
     }
@@ -384,12 +438,115 @@ mod tests {
             .collect()
     }
 
+    fn assert_files_rejects(files: &[FileSpec], expected: &str) {
+        let err = validate_files(files).unwrap_err();
+        assert!(
+            format!("{err}").contains(expected),
+            "expected '{expected}' in '{err}'"
+        );
+    }
+
     fn assert_rejects(root: &Root, expected: &str) {
         let err = validate_root(root).unwrap_err();
         assert!(
             format!("{err}").contains(expected),
             "expected '{expected}' in '{err}'"
         );
+    }
+
+    #[test]
+    fn file_mode_must_be_octal_permission_bits() {
+        for mode in ["0", "0600", "0644", "0755", "7777"] {
+            let files = vec![FileSpec {
+                path: "/etc/x".into(),
+                mode: Some(mode.into()),
+                ..Default::default()
+            }];
+            assert!(validate_files(&files).is_ok(), "{mode:?} must be accepted");
+        }
+        for mode in ["", "800", "0999", "abc", "12345", "-644"] {
+            let files = vec![FileSpec {
+                path: "/etc/x".into(),
+                mode: Some(mode.into()),
+                ..Default::default()
+            }];
+            assert_files_rejects(&files, "mode must be octal");
+        }
+    }
+
+    #[test]
+    fn file_base64_is_validated_before_deploy() {
+        for payload in ["", "aGVsbG8=", "AAAA", "AA==", "aGVs bG8="] {
+            let files = vec![FileSpec {
+                path: "/etc/x".into(),
+                content: crate::config::models::FileContent::Base64(payload.into()),
+                ..Default::default()
+            }];
+            assert!(
+                validate_files(&files).is_ok(),
+                "{payload:?} must be accepted"
+            );
+        }
+        for payload in ["aGVsbG8", "!!!!", "A===", "A=A=", "AA===="] {
+            let files = vec![FileSpec {
+                path: "/etc/x".into(),
+                content: crate::config::models::FileContent::Base64(payload.into()),
+                ..Default::default()
+            }];
+            assert_files_rejects(&files, "not valid base64");
+        }
+    }
+
+    #[test]
+    fn restart_services_must_be_init_script_names() {
+        let mut root = empty_root();
+        root.restart_services = Some(vec!["network".into(), "custom-svc".into()]);
+        assert!(validate_root(&root).is_ok());
+
+        root.restart_services = Some(vec!["bad name".into()]);
+        assert_rejects(&root, "restartServices[0]");
+    }
+
+    #[test]
+    fn root_password_secret_must_be_a_key() {
+        let mut root = empty_root();
+        root.root_password_secret = Some("pw".into());
+        assert!(validate_root(&root).is_ok());
+
+        root.root_password_secret = Some(String::new());
+        assert_rejects(&root, "rootPasswordSecret");
+        root.root_password_secret = Some("a b".into());
+        assert_rejects(&root, "rootPasswordSecret");
+    }
+
+    #[test]
+    fn remove_accepts_a_named_section() {
+        let mut root = empty_root();
+        root.remove = Some(vec!["network.old".into()]);
+        assert!(validate_root(&root).is_ok());
+    }
+
+    #[test]
+    fn remove_rejects_anything_but_config_dot_section() {
+        for entry in [
+            "network",
+            "network.@interface[0]",
+            "network.old.extra",
+            "3network.old",
+            "network.3old",
+            "network.old-name",
+        ] {
+            let mut root = empty_root();
+            root.remove = Some(vec![entry.into()]);
+            assert!(validate_root(&root).is_err(), "{entry:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn remove_rejects_a_section_settings_also_declares() {
+        let mut root = named_cfg("network", "lan", "interface", IndexMap::new());
+        root.remove = Some(vec!["network.lan".into()]);
+        assert_rejects(&root, "which settings also declares");
     }
 
     #[test]
@@ -466,6 +623,63 @@ mod tests {
         ] {
             assert_rejects(&anon_cfg(config, section, ty, options), expected);
         }
+    }
+
+    #[test]
+    fn rejects_empty_section_type() {
+        assert_rejects(
+            &named_cfg("firewall", "lan", "", IndexMap::new()),
+            "Invalid type",
+        );
+        assert_rejects(
+            &anon_cfg("firewall", "zone", "", IndexMap::new()),
+            "Invalid type",
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_numbers() {
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", Value::from(1.5))]),
+            ),
+            "network.lan.mtu is 1.5",
+        );
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", serde_json::json!([1, 2.5]))]),
+            ),
+            "network.lan.mtu[1] is 2.5",
+        );
+        assert!(
+            validate_root(&named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", Value::from(1500)), ("auto", Value::from(true))]),
+            ))
+            .is_ok()
+        );
+    }
+
+    /// The renderer would panic on a nested element.
+    #[test]
+    fn rejects_nested_list_element() {
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("dns", serde_json::json!(["1.1.1.1", [2, 3]]))]),
+            ),
+            "network.lan.dns contains a nested value",
+        );
     }
 
     #[test]
@@ -588,14 +802,12 @@ mod tests {
         root
     }
 
-    fn with_checksum_file(mut root: Root, path: &str, checksum: Option<&str>) -> Root {
-        root.files = Some(vec![crate::config::models::File {
+    fn checksum_file(path: &str, checksum: Option<&str>) -> Vec<FileSpec> {
+        vec![FileSpec {
             path: path.into(),
-            content: crate::config::models::FileContent::Text(String::new()),
-            executable: false,
             checksum: checksum.map(|s| s.to_string()),
-        }]);
-        root
+            ..Default::default()
+        }]
     }
 
     #[test]
@@ -635,7 +847,7 @@ mod tests {
     #[test]
     fn accepts_valid_checksum() {
         let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        assert!(validate_root(&with_checksum_file(empty_root(), "/etc/x", Some(sum))).is_ok());
+        assert!(validate_files(&checksum_file("/etc/x", Some(sum))).is_ok());
     }
 
     #[test]
@@ -645,8 +857,7 @@ mod tests {
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824Z",
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b98240",
         ] {
-            let root = with_checksum_file(empty_root(), "/etc/x", Some(bad));
-            let err = validate_root(&root).unwrap_err();
+            let err = validate_files(&checksum_file("/etc/x", Some(bad))).unwrap_err();
             assert!(
                 format!("{err}").contains("checksum"),
                 "'{bad}' must be rejected: {err}"
@@ -658,38 +869,26 @@ mod tests {
     fn allows_empty_file_content() {
         use crate::config::models::FileContent;
 
-        let ok = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/flag".into(),
-                content: FileContent::Text(String::new()),
-                executable: false,
-                checksum: None,
-            }]),
-            ..empty_root()
-        };
-        assert!(validate_root(&ok).is_ok(), "empty file content is allowed");
+        let ok = vec![FileSpec {
+            path: "/etc/flag".into(),
+            content: FileContent::Text(String::new()),
+            ..Default::default()
+        }];
+        assert!(validate_files(&ok).is_ok(), "empty file content is allowed");
 
-        let rel = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "etc/flag".into(),
-                content: FileContent::Text("x".into()),
-                executable: false,
-                checksum: None,
-            }]),
-            ..empty_root()
-        };
-        assert_rejects(&rel, "must be absolute");
+        let rel = vec![FileSpec {
+            path: "etc/flag".into(),
+            content: FileContent::Text("x".into()),
+            ..Default::default()
+        }];
+        assert_files_rejects(&rel, "must be absolute");
 
-        let dotdot = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/../flag".into(),
-                content: FileContent::Text("x".into()),
-                executable: false,
-                checksum: None,
-            }]),
-            ..empty_root()
-        };
-        assert_rejects(&dotdot, "must not contain '..'");
+        let dotdot = vec![FileSpec {
+            path: "/etc/../flag".into(),
+            content: FileContent::Text("x".into()),
+            ..Default::default()
+        }];
+        assert_files_rejects(&dotdot, "must not contain '..'");
     }
 
     #[test]
@@ -711,9 +910,6 @@ mod tests {
 
     #[test]
     fn rejects_raw_uci_shell_injection() {
-        // rawUci is written verbatim into the deploy script; any Shell
-        // metacharacter must be rejected so a single "command" cannot chain,
-        // substitute, or redirect.
         for bad in [
             "uci show system; rm -rf /",    // command chaining
             "uci set x=y $(id)",            // command substitution
@@ -730,8 +926,6 @@ mod tests {
             assert_rejects(&root, "shell metacharacter");
         }
 
-        // Values that legitimately contain a dot or equals are fine; only Shell
-        // metacharacters are rejected.
         let root = Root {
             raw_uci: Some(vec!["uci set network.lan.proto='static'".into()]),
             ..empty_root()

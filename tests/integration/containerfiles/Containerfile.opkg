@@ -14,7 +14,8 @@ RUN printf 'config system\n\toption hostname OpenWrt\n\toption timezone UTC\n' >
 RUN mkdir -p /etc/opkg
 
 # Install SSH, CA certs (for real HTTPS feeds), and test utilities.
-RUN opkg update && opkg install openssh-server openssl-util coreutils-base64 tcpdump ca-certificates ca-bundle
+RUN sed -i 's|https://downloads.openwrt.org|https://archive.openwrt.org|g' /etc/opkg/distfeeds.conf && \
+    opkg update && opkg install openssh-server openssl-util coreutils-base64 tcpdump ca-certificates ca-bundle
 
 # Clear default distfeeds so nuci's configured feeds are the only ones used.
 RUN printf '' > /etc/opkg/distfeeds.conf

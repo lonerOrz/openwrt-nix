@@ -18,13 +18,16 @@ test-nix:
 
 # --- Rust tests ------------------------------------------------------------
 
-# Unit tests
+# Offline tests: library units plus the CLI surface. No container, no network.
 test-unit:
-	cargo test --lib
+	cargo test --lib --test cli_test
 
 # Integration tests. Needs Docker/Podman and access to the package feeds.
 test-integration:
-	nix develop --command cargo test --test integration_test -- --test-threads=1
+	nix develop --command cargo test \
+		--test images_test --test lifecycle_test --test deploy_test \
+		--test package_test --test uci_semantics_test \
+		-- --test-threads=1
 
 # --- Quality ----------------------------------------------------------------
 
@@ -59,7 +62,7 @@ upgrade:
 #   just smoke-verbose root@192.168.1.1 ~/.ssh/id_ed25519
 # Show per-stage banners and the remote command trace.
 smoke-verbose *args:
-	./examples/verbose-smoke.sh {{args}}
+	./tests/smoke/verbose-smoke.sh {{args}}
 
 # --- Misc -------------------------------------------------------------------
 

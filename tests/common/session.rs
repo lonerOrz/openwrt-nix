@@ -3,18 +3,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-// Use a /tmp sandbox to avoid Git working tree pollution and isolate parallel test sessions.
+/// Placeholder standing in for the throwaway key in the integration configs.
+/// Substitution is asserted so an inline key can never reach the device.
+const PUBKEY_PLACEHOLDER: &str = "ssh-ed25519 @pubkey@ openwrt-test";
+
+// A /tmp sandbox keeps the Git working tree clean and isolates parallel sessions.
 pub struct SessionArtifacts {
-    // Kept alive for the session lifetime; never read directly.
-    #[allow(dead_code)]
     pub session_dir: PathBuf,
 
     pub ssh_key: PathBuf,
     pub sops_key_dir: PathBuf,
     pub opkg_json: PathBuf,
     pub apk_json: PathBuf,
-    /// UCI-only reset configs (packages and packageSources dropped), so resets
-    /// never touch the package manager and stay offline-safe.
+    /// Package keys dropped, so a reset never runs `opkg update`.
     pub opkg_reset_json: PathBuf,
     pub apk_reset_json: PathBuf,
 }
@@ -55,15 +56,12 @@ pub fn get_session_artifacts() -> &'static SessionArtifacts {
             &encrypted_secrets,
         );
 
-        // nix build uses --impure --expr to evaluate the sandbox configs without creating git flakes.
+        // Sandbox copies are not git-tracked, so evaluation needs --impure --expr.
         let opkg_json = eval_nix_json(&manifest_dir, &temp_opkg_nix);
         let apk_json = eval_nix_json(&manifest_dir, &temp_apk_nix);
 
-        // Reset configs are derived from the (already-substituted) full configs
-        // via nix (see integration/configs/test_config_reset{,_apk}.nix), dropping only the
-        // package-manager keys. This keeps the single nix source of truth and the
-        // eval_nix_json pipeline intact; `reset_uci_state` is offline-safe and
-        // never runs `opkg update`/`apk update`.
+        // Derived from the full configs with package keys stripped: the reset
+        // path must never reach the network.
         let opkg_reset_json = eval_nix_json(
             &manifest_dir,
             &session_dir.join("integration/configs/test_config_reset.nix"),
@@ -230,10 +228,13 @@ fn prepare_nix_file(
         )
     });
 
-    let updated = content.replace(
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEGPJpRJiBIHwzjGVJxKYGO8nCrhAbHnqHox3X+qkRM8 openwrt-test",
-        pub_key.trim(),
+    assert!(
+        content.contains(PUBKEY_PLACEHOLDER),
+        "{} must carry the {} placeholder; an inline key would be deployed verbatim",
+        dest_path.display(),
+        PUBKEY_PLACEHOLDER
     );
+    let updated = content.replace(PUBKEY_PLACEHOLDER, pub_key.trim());
     let updated = updated.replace("./secrets.enc.json", encrypted_secrets.to_str().unwrap());
     let updated = if !updated.contains("nuci_test.marker") {
         updated.replace(
@@ -281,11 +282,23 @@ pub fn sops_key_file() -> PathBuf {
     get_session_artifacts().sops_key_dir.join("keys.txt")
 }
 
-/// Returns a FRESH container per test.
+/// Runs `f` with `SOPS_AGE_KEY_FILE` pointing at this session's generated key.
 ///
-/// Shared containers caused cross-test contamination: a detached success reload
-/// could fire into a later test's setup. Each `Target` owns its container and
-/// stops it on drop.
+/// `set_var` is thread-unsafe; the harness only ever writes this one
+/// deterministic key path, so no reader can observe a torn value.
+pub fn with_sops_env<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _artifacts = get_session_artifacts();
+    unsafe {
+        std::env::set_var("SOPS_AGE_KEY_FILE", sops_key_file().to_str().unwrap());
+    }
+    f()
+}
+
+/// A fresh container per test: with a shared one, a detached reload from an
+/// earlier test fires into a later test's setup.
 pub async fn get_opkg_target() -> Target {
     Target::new("opkg")
         .await
@@ -302,12 +315,10 @@ pub fn opkg_json_path() -> PathBuf {
     get_session_artifacts().opkg_json.clone()
 }
 
-/// UCI-only reset config, so resets stay offline.
 pub fn opkg_reset_json_path() -> PathBuf {
     get_session_artifacts().opkg_reset_json.clone()
 }
 
-/// UCI-only reset config for the apk target.
 pub fn apk_reset_json_path() -> PathBuf {
     get_session_artifacts().apk_reset_json.clone()
 }

@@ -39,24 +39,29 @@
       };
       cfg = res.config.uci;
 
-      # Omitting the secrets field means any @placeholder@ in settings fails to compile — catches misconfig early.
+      # Omitting the secrets field means any @placeholder@ in settings is left unresolved — catches misconfig early.
       filesJson = map (
         f:
         {
           path = f.path;
           executable = f.executable;
-          content =
-            if f.base64 != null then
-              {
-                base64 = f.base64;
-              }
-            else if f.content != null then
-              f.content
-            else
-              "";
         }
+        // (lib.optionalAttrs (f.base64 != null) {
+          content = {
+            base64 = f.base64;
+          };
+        })
+        // (lib.optionalAttrs (f.content != null) {
+          content = f.content;
+        })
+        // (lib.optionalAttrs (f.source != null) {
+          source = toString f.source;
+        })
         // (lib.optionalAttrs (f.checksum != null) {
           inherit (f) checksum;
+        })
+        // (lib.optionalAttrs (f.mode != null) {
+          inherit (f) mode;
         })
       ) cfg.files;
 
@@ -68,6 +73,9 @@
           packageSources
           sshKeys
           rawUci
+          remove
+          restartServices
+          rootPasswordSecret
           ;
         files = filesJson;
       };
@@ -88,7 +96,8 @@
             set -e
             SCRIPT
 
-            ${nuci}/bin/nuci compile --no-sops "${uciJson}" >> $out/etc/uci-defaults/99-nuci-bootstrap
+            # --require-resolved: an image must never bake an unresolved @placeholder@ onto the device.
+            ${nuci}/bin/nuci compile --no-sops --require-resolved "${uciJson}" >> $out/etc/uci-defaults/99-nuci-bootstrap
 
             cat >> $out/etc/uci-defaults/99-nuci-bootstrap <<'SCRIPT'
             uci commit

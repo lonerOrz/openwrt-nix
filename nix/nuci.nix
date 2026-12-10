@@ -12,8 +12,8 @@ let
       let
         base = baseNameOf name;
         isInsideSrc = lib.hasPrefix (toString ../. + "/src") name;
-        # tests/samples/** holds lib-test snapshot fixtures (cargo test --lib);
-        # the Nix build runs the lib suite, so they must be in the sandbox.
+        # Lib-test fixtures live in src/compile/testdata and are covered by
+        # isInsideSrc; tests/** is kept for the integration suite.
         isInsideTests = lib.hasPrefix (toString ../. + "/tests") name;
       in
       base == "Cargo.toml"

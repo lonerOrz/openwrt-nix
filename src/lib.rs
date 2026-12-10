@@ -1,5 +1,8 @@
+pub mod cli;
+mod cmd;
 pub mod compile;
 pub mod config;
+mod shell;
 pub mod target;
 pub mod utils;
 

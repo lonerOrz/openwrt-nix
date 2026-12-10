@@ -1,14 +1,14 @@
-use crate::config::models::{PackageSources, PkgBackend, Section};
+use crate::config::models::{PackageSources, PkgBackend};
 use crate::config::package::{PackageAction, RemotePath};
-use crate::utils::error::ConfigError;
-use crate::utils::helpers::{extract_package_name, push_escaped_single_quotes, shell_quote};
-use indexmap::IndexMap;
+use crate::shell::{push_escaped_single_quotes, quote};
+use crate::utils::error::NuciError;
+use crate::utils::helpers::extract_package_name;
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
 impl PkgBackend {
     pub(crate) fn is_installed_cmd(&self, pkg: &str) -> String {
-        let quoted = shell_quote(pkg);
+        let quoted = quote(pkg);
         match self {
             PkgBackend::Opkg => {
                 format!("opkg status {quoted} 2>/dev/null | grep -q 'Status:.*installed'")
@@ -19,7 +19,7 @@ impl PkgBackend {
 
     pub(crate) fn install_expr(&self, pkgs: &[String]) -> String {
         debug_assert!(!pkgs.is_empty());
-        let quoted: Vec<String> = pkgs.iter().map(|p| shell_quote(p)).collect();
+        let quoted: Vec<String> = pkgs.iter().map(|p| quote(p)).collect();
         match self {
             PkgBackend::Opkg => format!(
                 "if [ \"$NEED_INSTALL\" = true ]; then\n\
@@ -46,7 +46,7 @@ impl PkgBackend {
 
     pub(crate) fn remove_expr(&self, pkgs: &[String]) -> String {
         debug_assert!(!pkgs.is_empty());
-        let quoted: Vec<String> = pkgs.iter().map(|p| shell_quote(p)).collect();
+        let quoted: Vec<String> = pkgs.iter().map(|p| quote(p)).collect();
         match self {
             PkgBackend::Opkg => format!(
                 "if [ \"$NEED_REMOVE\" = true ]; then\n\
@@ -71,13 +71,11 @@ impl PkgBackend {
         }
     }
 
-    /// Install from the staged `/tmp/<file>`, verify registration, then clean up.
-    ///
     /// `--allow-untrusted` is correct for unsigned local apk packages only. The
     /// post-install check catches a silent non-registering install.
     pub(crate) fn local_install_block(&self, pkg_name: &str, remote: &RemotePath) -> String {
         let probe = self.is_installed_cmd(pkg_name);
-        let path = shell_quote(remote.as_str());
+        let path = quote(remote.as_str());
         match self {
             PkgBackend::Opkg => format!(
                 "\nif ! {probe}; then\n    opkg install {path}\nfi\n\
@@ -118,11 +116,10 @@ impl PkgBackend {
     }
 }
 
-/// `opkgFeeds` is valid only on opkg, `apkRepositories` only on apk.
 fn resolve_feeds(
     backend: PkgBackend,
     sources: &PackageSources,
-) -> Result<Option<Vec<String>>, ConfigError> {
+) -> Result<Option<Vec<String>>, NuciError> {
     match backend {
         PkgBackend::Opkg => {
             if sources
@@ -130,7 +127,7 @@ fn resolve_feeds(
                 .as_ref()
                 .is_some_and(|r| !r.is_empty())
             {
-                return Err(ConfigError::Validation(
+                return Err(NuciError::Validation(
                     "packageSources.apkRepositories is set but the target uses opkg; remove it \
                      (opkg targets use packageSources.opkgFeeds)"
                         .into(),
@@ -140,7 +137,7 @@ fn resolve_feeds(
         }
         PkgBackend::Apk => {
             if sources.opkg_feeds.as_ref().is_some_and(|f| !f.is_empty()) {
-                return Err(ConfigError::Validation(
+                return Err(NuciError::Validation(
                     "packageSources.opkgFeeds is set but the target uses apk; remove it (apk \
                      targets use packageSources.apkRepositories)"
                         .into(),
@@ -151,31 +148,14 @@ fn resolve_feeds(
     }
 }
 
-/// Legacy entry point retained for callers and tests. This now delegates to the
-/// structured UCI model in `crate::compile::uci`, producing byte-identical
-/// output. The structured types are the supported interface going forward; this
-/// wrapper exists only to avoid churning every caller.
-///
-/// Each UCI op is emitted as its own `uci <verb>` line (not a batch heredoc) so
-/// a deploy script under `set -e` aborts at the first failing command — `uci
-/// batch` can swallow an inner failure and still exit 0.
-pub(crate) fn serialize_uci(
-    writer: &mut String,
-    configs: &IndexMap<String, IndexMap<String, Section>>,
-) -> Result<(), ConfigError> {
-    crate::compile::uci::compile_and_render(writer, configs)
-}
-
 pub(crate) fn serialize_package_management(
     writer: &mut String,
     backend: PkgBackend,
     sources: Option<&PackageSources>,
     packages: Option<&[String]>,
-) -> Result<(), ConfigError> {
-    // Configure package feeds BEFORE install/remove so the manager can resolve
-    // the configured repositories. The apk/opkg test images clear their default
-    // distfeeds, so a configured feed must be on disk before `apk add`/`opkg
-    // install` runs — otherwise the fetch fails with no repositories configured.
+) -> Result<(), NuciError> {
+    // Feeds must be on disk before install/remove: the apk/opkg images clear
+    // their default distfeeds, so `apk add`/`opkg install` would find none.
     let mut wrote_feeds = false;
     if let Some(src_val) = sources
         && let Some(feeds) = resolve_feeds(backend, src_val)?
@@ -186,8 +166,7 @@ pub(crate) fn serialize_package_management(
     }
 
     if wrote_feeds {
-        // Refresh the index after custom feeds/repos are written, so local
-        // packages depending on feed-provided packages resolve. Idempotent.
+        // Local packages may depend on feed packages, so refresh the index first.
         writeln!(
             writer,
             "{}",
@@ -207,7 +186,7 @@ pub(crate) fn serialize_package_management(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| {
-                    ConfigError::Validation(format!(
+                    NuciError::Validation(format!(
                         "Invalid localPackages entry '{ipk_path_str}': not a file path"
                     ))
                 })?;
@@ -274,8 +253,16 @@ pub(crate) fn serialize_package_management(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::uci::{compile_and_render, render_wipe};
     use crate::config::models::{Section, SectionData};
+    use indexmap::IndexMap;
     use serde_json::Value;
+
+    fn wipe(config: &str, ty: &str) -> String {
+        let mut out = String::new();
+        render_wipe(&mut out, config, ty);
+        out
+    }
 
     #[test]
     fn serialize_named_section() {
@@ -293,7 +280,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("if uci -q get network.lan; then uci -q delete network.lan; fi"));
         assert!(w.contains("set network.lan=interface"));
@@ -323,7 +310,7 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("add dropbear dropbear"));
         assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
@@ -334,9 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_uci_emits_discrete_commands() {
-        // Discrete `uci <verb>` lines (not a batch heredoc) so a deploy script
-        // under `set -e` aborts at the first failing command.
+    fn renders_discrete_commands() {
         let mut configs = IndexMap::new();
         let mut sections = IndexMap::new();
         let mut options = IndexMap::new();
@@ -351,7 +336,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         let lines: Vec<&str> = w.lines().collect();
         let set_line = lines
@@ -386,7 +371,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
         assert!(w.contains("if uci -q get network.lan; then uci -q delete network.lan; fi"));
     }
 
@@ -410,10 +395,10 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete firewall.@rule[0]; do :; done"));
-        assert!(w.contains("while uci -q delete firewall.@redirect[0]; do :; done"));
+        assert!(w.contains(wipe("firewall", "rule").as_str()));
+        assert!(w.contains(wipe("firewall", "redirect").as_str()));
         assert!(w.contains("add firewall rule"));
         assert!(w.contains("add firewall redirect"));
         assert!(w.contains("set firewall.@rule[0]"));
@@ -444,7 +429,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@rule[0]"));
         assert!(w.contains("set firewall.@redirect[0]"));
@@ -476,7 +461,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@redirect[0]"));
         assert!(w.contains("set firewall.@rule[0]"));
@@ -503,7 +488,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@rule[0]"));
         assert!(w.contains("set firewall.@rule[1]"));
@@ -540,46 +525,10 @@ mod tests {
         };
 
         let mut a = String::new();
-        serialize_uci(&mut a, &build()).unwrap();
+        compile_and_render(&mut a, &build()).unwrap();
         let mut b = String::new();
-        serialize_uci(&mut b, &build()).unwrap();
+        compile_and_render(&mut b, &build()).unwrap();
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn serialize_named_section_empty_type_succeeds() {
-        let mut configs = IndexMap::new();
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "lan".into(),
-            Section::Named(SectionData {
-                section_type: String::new(),
-                options: IndexMap::new(),
-            }),
-        );
-        configs.insert("network".into(), sections);
-
-        let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
-        assert!(w.contains("set network.lan="));
-    }
-
-    #[test]
-    fn serialize_list_section_empty_type_succeeds() {
-        let mut configs = IndexMap::new();
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "dropbear".into(),
-            Section::List(vec![SectionData {
-                section_type: String::new(),
-                options: IndexMap::new(),
-            }]),
-        );
-        configs.insert("dropbear".into(), sections);
-
-        let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
-        assert!(w.contains("add dropbear "));
     }
 
     #[test]
@@ -606,7 +555,7 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert_eq!(w.matches("add dropbear dropbear").count(), 2);
         assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
@@ -629,9 +578,9 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete network.@interface[0]; do :; done"));
+        assert!(w.contains(wipe("network", "interface").as_str()));
         assert!(w.contains("add network interface"));
         assert!(w.contains("set network.@interface[0].proto='static'"));
     }
@@ -851,9 +800,9 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("while uci -q delete dropbear.@dropbear[0]; do :; done"));
+        assert!(w.contains(wipe("dropbear", "dropbear").as_str()));
         let add_count = w.matches("add dropbear dropbear").count();
         assert_eq!(add_count, 1);
     }
@@ -864,18 +813,13 @@ mod tests {
         assert!(normal.contains("apk add 'luci' 'tcpdump'"));
 
         let malicious = PkgBackend::Apk.install_expr(&["$(touch /tmp/pwned)".into(), "a;b".into()]);
-        // Each name must be wrapped in single quotes and escaped, never interpolated bare.
         assert!(malicious.contains("'$(touch /tmp/pwned)'"));
         assert!(malicious.contains("'a;b'"));
-        // The payload is wrapped in single quotes, so it cannot be executed by the shell.
         assert!(!malicious.contains("; touch"));
     }
 
     #[test]
     fn install_expr_exits_on_failure_after_retries() {
-        // Both backends must detect a failed install (all retries exhausted) and
-        // `exit 1` so `set -e` aborts the deploy script and reports failure —
-        // not a false success. Previously only `remove_expr` had this guard.
         for backend in [PkgBackend::Opkg, PkgBackend::Apk] {
             let expr = backend.install_expr(&["luci".into()]);
             assert!(expr.contains("__nuci_rc=1"), "{backend:?} seeds __nuci_rc");

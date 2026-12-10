@@ -1,6 +1,6 @@
-# Configuration Examples
+# Configuration examples
 
-## Network and Firewall
+## Network and firewall
 
 ```nix
 {
@@ -18,7 +18,7 @@
 
 ## Wireless
 
-> Secrets use `@name@` placeholders (this project's syntax, not sops-nix's `{{name}}`), resolved from decrypted SOPS values in memory at compile time.
+Secrets use `@name@` placeholders, not sops-nix's `{{name}}`. They are resolved from decrypted SOPS values in memory at compile time.
 
 ```nix
 {
@@ -35,7 +35,7 @@
 
 ## Packages
 
-> `opkgFeeds` and `apkRepositories` are mutually exclusive and must match `packageManager`.
+`opkgFeeds` and `apkRepositories` are mutually exclusive and must match `packageManager`.
 
 ```nix
 {
@@ -49,7 +49,7 @@
 }
 ```
 
-## Custom Files
+## Custom files
 
 ```nix
 {
@@ -61,11 +61,35 @@
       executable = true;
       checksum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
     }
+    # read the body from a file; binary content is base64-encoded for you
+    { path = "/usr/share/app/logo.png"; source = ./logo.png; }
+    # a body filled by @tinc_key@ defaults to mode 0600
+    { path = "/etc/tinc/rsa_key.priv"; content = "@tinc_key@"; }
   ];
 }
 ```
 
-## Raw UCI Commands
+## Removing sections
+
+A section left out of `settings` stays on the target. To delete one, name it in `uci.remove`. The delete is guarded, so a second deploy does nothing.
+
+```nix
+{
+  uci.remove = [ "network.old" "dhcp.odhcpd" ];
+}
+```
+
+## Restarting services
+
+`reload_config` covers most changes. List a service here when it needs a full restart.
+
+```nix
+{
+  uci.restartServices = [ "tinc" ];
+}
+```
+
+## Raw UCI commands
 
 ```nix
 {
@@ -76,7 +100,7 @@
 }
 ```
 
-## Firmware Build
+## Firmware build
 
 ```nix
 exampleFirmware = uci.buildFirmware {

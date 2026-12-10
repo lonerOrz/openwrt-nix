@@ -1,5 +1,5 @@
 use crate::config::models::{FileContent, Root, Section};
-use crate::utils::error::ConfigError;
+use crate::utils::error::NuciError;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -8,7 +8,19 @@ use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 
-/// Decrypted secret values by key; plaintext is reachable only via [`SecretMap::get`].
+/// How `@name@` placeholders are handled while compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPolicy {
+    /// Decrypt and inline; an unresolved placeholder is an error.
+    Decrypt,
+    /// Do not decrypt; placeholders pass through verbatim.
+    KeepPlaceholders,
+    /// Reject unresolved placeholders, so an image build cannot bake one in.
+    RejectPlaceholders,
+}
+
+/// Decrypted secret values by key; plaintext is reachable only through `get` and the
+/// crate-private `as_map`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretMap {
     inner: HashMap<String, String>,
@@ -19,7 +31,6 @@ impl SecretMap {
         Self { inner }
     }
 
-    /// The deliberate boundary where plaintext secret material is handed out.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.inner.get(key).map(|s| s.as_str())
     }
@@ -39,6 +50,37 @@ impl SecretMap {
     /// Secret identifiers (not values) — safe to log.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.inner.keys().map(|k| k.as_str())
+    }
+
+    /// Plaintext values, for resolving the real twin; never display them.
+    pub(crate) fn as_map(&self) -> &HashMap<String, String> {
+        &self.inner
+    }
+
+    pub fn masked(&self) -> HashMap<String, String> {
+        self.inner
+            .keys()
+            .map(|name| (name.clone(), format!("<secret:{name}>")))
+            .collect()
+    }
+
+    /// Replace each secret plaintext with `<secret:name>`; longest value first, so a
+    /// shorter value cannot split a longer one.
+    pub fn redact(&self, text: &str) -> String {
+        let mut values: Vec<(&str, &str)> = self
+            .inner
+            .iter()
+            .map(|(name, value)| (value.as_str(), name.as_str()))
+            .collect();
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+
+        let mut out = text.to_string();
+        for (value, name) in values {
+            if !value.is_empty() && out.contains(value) {
+                out = out.replace(value, &format!("<secret:{name}>"));
+            }
+        }
+        out
     }
 }
 
@@ -99,7 +141,6 @@ fn insert_secrets(
             .get(&secret_id)
             .is_some_and(|existing| existing != secret.as_str())
         {
-            // Return the conflicting key id, never the plaintext secret value.
             Err(secret_id)
         } else {
             secrets.insert(secret_id, secret.clone());
@@ -113,10 +154,13 @@ fn insert_secrets(
     }
 }
 
+/// A syntactically valid but unknown placeholder errors when `strict`; an invalid
+/// (non-identifier) one always passes through.
 pub(crate) fn interpolate_secrets<'a>(
     option_val: &'a str,
     secrets: &HashMap<String, String>,
-) -> Result<Cow<'a, str>, ConfigError> {
+    strict: bool,
+) -> Result<Cow<'a, str>, NuciError> {
     if !option_val.contains('@') {
         return Ok(Cow::Borrowed(option_val));
     }
@@ -144,10 +188,9 @@ pub(crate) fn interpolate_secrets<'a>(
                         c.is_ascii_alphanumeric() || ['_', '-', '.', '[', ']'].contains(&c)
                     });
 
-                if is_valid_identifier {
-                    return Err(ConfigError::Validation(format!(
-                        "Tried to use secret {}, but no secret with this name specified.",
-                        secret_name
+                if is_valid_identifier && strict {
+                    return Err(NuciError::Validation(format!(
+                        "No secret named '{secret_name}' is defined (referenced as @{secret_name}@)"
                     )));
                 } else {
                     current_pos = start + 1;
@@ -166,15 +209,19 @@ pub(crate) fn interpolate_secrets<'a>(
     }
 }
 
-fn resolve_value(val: &mut Value, secrets: &HashMap<String, String>) -> Result<(), ConfigError> {
+fn resolve_value(
+    val: &mut Value,
+    secrets: &HashMap<String, String>,
+    strict: bool,
+) -> Result<(), NuciError> {
     match val {
         Value::String(s) => {
-            let interpolated = interpolate_secrets(s, secrets)?;
+            let interpolated = interpolate_secrets(s, secrets, strict)?;
             *s = interpolated.into_owned();
         }
         Value::Array(arr) => {
             for item in arr {
-                resolve_value(item, secrets)?;
+                resolve_value(item, secrets, strict)?;
             }
         }
         _ => {}
@@ -182,30 +229,26 @@ fn resolve_value(val: &mut Value, secrets: &HashMap<String, String>) -> Result<(
     Ok(())
 }
 
-/// Resolve `@name@` placeholders in a field whitelist.
-///
-/// Interpolated: `settings[*].options[*]`, `packageSources.{opkgFeeds,apkRepositories}`,
-/// `rawUci[*]`, `files[*].content` (Text only), `sshKeys[*]`.
-/// Not interpolated: `packages`, `packageSources.localPackages`, `files[*].base64`.
-///
-/// `@name@` is project-local (not sops-nix's `{{name}}`); unknown identifiers error.
+/// Resolve `@name@` placeholders in `settings`, feeds, `rawUci`, text `files` and
+/// `sshKeys`; `packages`, `localPackages` and base64 content are never touched.
 pub(crate) fn resolve_secrets(
     mut root: Root,
     secrets: &HashMap<String, String>,
-) -> Result<Root, ConfigError> {
+    strict: bool,
+) -> Result<Root, NuciError> {
     for sections in root.settings.values_mut() {
         for section in sections.values_mut() {
             match section {
                 Section::List(arr) => {
                     for section in arr {
                         for (_, v) in section.options.iter_mut() {
-                            resolve_value(v, secrets)?;
+                            resolve_value(v, secrets, strict)?;
                         }
                     }
                 }
                 Section::Named(section) => {
                     for (_, v) in section.options.iter_mut() {
-                        resolve_value(v, secrets)?;
+                        resolve_value(v, secrets, strict)?;
                     }
                 }
             }
@@ -221,7 +264,7 @@ pub(crate) fn resolve_secrets(
         .flatten()
         {
             for feed in feeds {
-                let interpolated = interpolate_secrets(feed, secrets)?;
+                let interpolated = interpolate_secrets(feed, secrets, strict)?;
                 *feed = interpolated.into_owned();
             }
         }
@@ -229,29 +272,38 @@ pub(crate) fn resolve_secrets(
 
     if let Some(raw) = &mut root.raw_uci {
         for line in raw.iter_mut() {
-            let interpolated = interpolate_secrets(line, secrets)?;
+            let interpolated = interpolate_secrets(line, secrets, strict)?;
             *line = interpolated.into_owned();
         }
     }
 
-    if let Some(files) = &mut root.files {
-        for file in files.iter_mut() {
-            if let FileContent::Text(text) = &mut file.content {
-                let interpolated = interpolate_secrets(text, secrets)?;
-                file.content = FileContent::Text(interpolated.into_owned());
-            }
-        }
-    }
-
     for key in root.ssh_keys.iter_mut() {
-        let interpolated = interpolate_secrets(key, secrets)?;
+        let interpolated = interpolate_secrets(key, secrets, strict)?;
         *key = interpolated.into_owned();
     }
 
     Ok(root)
 }
 
-pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>, ConfigError> {
+/// Interpolates `@name@` in text bodies; a filled body defaults to 0600.
+pub(crate) fn resolve_file_secrets(
+    files: &mut [crate::config::models::FileOp],
+    secrets: &HashMap<String, String>,
+    strict: bool,
+) -> Result<(), NuciError> {
+    for file in files {
+        if let FileContent::Text(text) = &mut file.body {
+            let interpolated = interpolate_secrets(text, secrets, strict)?;
+            if interpolated.as_ref() != text.as_str() {
+                file.secret_bearing = true;
+            }
+            file.body = FileContent::Text(interpolated.into_owned());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>, NuciError> {
     let dir = Path::new(dir_path);
     let mut secrets = HashMap::new();
     if !dir.is_dir() {
@@ -268,7 +320,7 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
             let parsed: Value = serde_json::from_reader(BufReader::new(sec_file))?;
 
             let Value::Object(obj) = parsed else {
-                return Err(ConfigError::Validation(format!(
+                return Err(NuciError::Validation(format!(
                     "Secret file '{}' must contain a JSON object at the top level",
                     path.display()
                 )));
@@ -279,8 +331,8 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
                     continue;
                 }
                 if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
-                    return Err(ConfigError::Validation(format!(
-                        "Secret key '{}' conflicts with different values across files. File causing conflict: '{}'",
+                    return Err(NuciError::Validation(format!(
+                        "Secret key '{}' conflicts with a different value; second definition in '{}'",
                         conflict,
                         path.display()
                     )));
@@ -291,21 +343,19 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
     Ok(secrets)
 }
 
-/// Merge `incoming` into `existing`: identical values merge, conflicting values error.
-///
-/// A bare `HashMap::extend` would silently overwrite the SOPS value with the
-/// directory value. The error names the conflicting key, never the plaintext.
+/// Merge `incoming` into `existing`: identical values merge, conflicting values
+/// error naming the key, never the plaintext. A bare `extend` would silently
+/// overwrite the SOPS value.
 pub(crate) fn merge_secrets(
     existing: &mut HashMap<String, String>,
     incoming: HashMap<String, String>,
-) -> Result<(), ConfigError> {
+) -> Result<(), NuciError> {
     for (k, v) in incoming {
         if let Some(prev) = existing.get(&k) {
             if prev != &v {
-                return Err(ConfigError::Validation(format!(
-                    "Secret key '{k}' conflicts with a different value loaded from another \
-                     secret source; secret values must be consistent across SOPS and the \
-                     secrets directory"
+                return Err(NuciError::Validation(format!(
+                    "Secret key '{k}' conflicts with a different value from another secret \
+                     source; SOPS and the secrets directory must agree"
                 )));
             }
         } else {
@@ -315,7 +365,7 @@ pub(crate) fn merge_secrets(
     Ok(())
 }
 
-pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, ConfigError> {
+pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, NuciError> {
     let mut secrets = HashMap::new();
     let sops_files = match root.secrets.as_ref().and_then(|s| s.sops.as_ref()) {
         Some(sops) => &sops.files,
@@ -324,7 +374,7 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
 
     for file in sops_files {
         if !Path::new(file).exists() {
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "Configured SOPS file not found: {file}"
             )));
         }
@@ -332,11 +382,11 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
         let output = Command::new("sops")
             .args(["-d", "--output-type", "json", file])
             .output()
-            .map_err(|e| ConfigError::Sops(format!("Failed to run sops: {e}")))?;
+            .map_err(|e| NuciError::Sops(format!("Failed to run sops: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "Failed to decrypt sops file: {file}{}",
                 if stderr.is_empty() {
                     String::new()
@@ -347,10 +397,10 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
         }
 
         let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| ConfigError::Sops(format!("Failed to parse decrypted JSON: {e}")))?;
+            .map_err(|e| NuciError::Sops(format!("Failed to parse decrypted JSON: {e}")))?;
 
         let Value::Object(obj) = parsed else {
-            return Err(ConfigError::Sops(format!(
+            return Err(NuciError::Sops(format!(
                 "SOPS file '{file}' must contain a JSON object at the top level"
             )));
         };
@@ -360,8 +410,8 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
                 continue;
             }
             if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
-                return Err(ConfigError::Sops(format!(
-                    "Secret key '{conflict}' conflicts with different values across SOPS files. File causing conflict: '{file}'"
+                return Err(NuciError::Sops(format!(
+                    "Secret key '{conflict}' conflicts with a different value; second definition in SOPS file '{file}'"
                 )));
             }
         }
@@ -379,7 +429,6 @@ mod tests {
 
     #[test]
     fn secret_map_debug_redacts_values() {
-        // Plaintext secret material must never reach a log.
         let mut m = std::collections::HashMap::new();
         m.insert("root_password".to_string(), "PLAINTEXT_PW".to_string());
         m.insert("wifi_pass".to_string(), "PLAINTEXT_WIFI".to_string());
@@ -388,10 +437,8 @@ mod tests {
         let dbg = format!("{sm:?}");
         assert!(!dbg.contains("PLAINTEXT_PW"), "secret leaked: {dbg}");
         assert!(!dbg.contains("PLAINTEXT_WIFI"), "secret leaked: {dbg}");
-        // Identifiers are safe and useful for debugging.
         assert!(dbg.contains("root_password"), "got: {dbg}");
         assert!(dbg.contains("count: 2"), "got: {dbg}");
-        // The only way to read a value is an explicit get().
         assert_eq!(sm.get("root_password"), Some("PLAINTEXT_PW"));
         assert_eq!(sm.get("missing"), None);
         assert!(sm.contains_key("wifi_pass"));
@@ -414,6 +461,9 @@ mod tests {
             ssh_keys: vec![],
             secrets: None,
             raw_uci: None,
+            remove: None,
+            restart_services: None,
+            root_password_secret: None,
             files: None,
         }
     }
@@ -451,45 +501,137 @@ mod tests {
 
     #[test]
     fn interpolate_no_at() {
-        let s = interpolate_secrets("plain text", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("plain text", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "plain text");
     }
 
     #[test]
     fn interpolate_empty_secrets_errors_on_valid_placeholder() {
-        let err = interpolate_secrets("@secret@", &HashMap::new()).unwrap_err();
+        let err = interpolate_secrets("@secret@", &HashMap::new(), true).unwrap_err();
         assert!(format!("{err}").contains("secret"));
     }
 
     #[test]
     fn interpolate_single_secret() {
-        let s =
-            interpolate_secrets("key=@wifi_key@", &secrets(&[("wifi_key", "hunter2")])).unwrap();
+        let s = interpolate_secrets("key=@wifi_key@", &secrets(&[("wifi_key", "hunter2")]), true)
+            .unwrap();
         assert_eq!(s.as_ref(), "key=hunter2");
     }
 
     #[test]
     fn interpolate_multiple_secrets() {
-        let s = interpolate_secrets("@a@_@b@", &secrets(&[("a", "x"), ("b", "y")])).unwrap();
+        let s = interpolate_secrets("@a@_@b@", &secrets(&[("a", "x"), ("b", "y")]), true).unwrap();
         assert_eq!(s.as_ref(), "x_y");
     }
 
     #[test]
     fn interpolate_missing_secret_errors() {
-        let err = interpolate_secrets("@missing@", &secrets(&[("other", "v")])).unwrap_err();
+        let err = interpolate_secrets("@missing@", &secrets(&[("other", "v")]), true).unwrap_err();
         assert!(format!("{err}").contains("missing"));
     }
 
     #[test]
     fn interpolate_non_identifier_passthrough() {
-        let s = interpolate_secrets("@not valid@", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("@not valid@", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "@not valid@");
     }
 
     #[test]
     fn interpolate_at_boundary_only() {
-        let s = interpolate_secrets("@@", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("@@", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "@@");
+    }
+
+    #[test]
+    fn interpolate_lenient_keeps_unknown_placeholder() {
+        let s = interpolate_secrets("@missing@", &HashMap::new(), false).unwrap();
+        assert_eq!(s.as_ref(), "@missing@");
+    }
+
+    #[test]
+    fn interpolate_lenient_keeps_unknown_but_resolves_known() {
+        let s = interpolate_secrets("@a@_@unknown@", &secrets(&[("a", "x")]), false).unwrap();
+        assert_eq!(s.as_ref(), "x_@unknown@");
+    }
+
+    #[test]
+    fn interpolate_lenient_still_resolves_known_placeholders() {
+        let s = interpolate_secrets(
+            "key=@wifi_key@",
+            &secrets(&[("wifi_key", "hunter2")]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.as_ref(), "key=hunter2");
+    }
+
+    #[test]
+    fn interpolate_strict_errors_where_lenient_keeps() {
+        let secrets = secrets(&[("other", "v")]);
+        assert!(interpolate_secrets("@missing@", &secrets, true).is_err());
+        assert_eq!(
+            interpolate_secrets("@missing@", &secrets, false)
+                .unwrap()
+                .as_ref(),
+            "@missing@"
+        );
+    }
+
+    #[test]
+    fn resolve_secrets_lenient_keeps_placeholders_everywhere() {
+        let root = Root {
+            raw_uci: Some(vec!["uci set network.wan.username='@wan_user@'".into()]),
+            ssh_keys: vec!["ssh-ed25519 @pubkey@ user@host".into()],
+            ..section(
+                "wireless",
+                "radio0",
+                "wifi-iface",
+                IndexMap::from([("key".into(), Value::String("@wifi_pass@".into()))]),
+            )
+        };
+        let resolved = resolve_secrets(root, &HashMap::new(), false).unwrap();
+
+        if let Section::Named(s) = &resolved.settings["wireless"]["radio0"] {
+            assert_eq!(s.options["key"], "@wifi_pass@");
+        } else {
+            panic!("Expected Section::Named");
+        }
+        assert_eq!(
+            resolved.raw_uci.unwrap()[0],
+            "uci set network.wan.username='@wan_user@'"
+        );
+        assert_eq!(resolved.ssh_keys[0], "ssh-ed25519 @pubkey@ user@host");
+    }
+
+    #[test]
+    fn secret_map_masked_maps_names_to_display_tokens() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2"), ("api", "s3cr3t")]));
+        let masked = sm.masked();
+        assert_eq!(masked.len(), 2);
+        assert_eq!(masked["wifi_pass"], "<secret:wifi_pass>");
+        assert_eq!(masked["api"], "<secret:api>");
+        assert!(!masked.values().any(|v| v.contains("hunter2")));
+    }
+
+    #[test]
+    fn redact_replaces_every_occurrence() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2")]));
+        let out = sm.redact("a=hunter2 b=hunter2");
+        assert_eq!(out, "a=<secret:wifi_pass> b=<secret:wifi_pass>");
+    }
+
+    #[test]
+    fn redact_longest_value_first() {
+        let sm = SecretMap::new(secrets(&[("short", "abc"), ("long", "abcdef")]));
+        assert_eq!(sm.redact("v=abcdef"), "v=<secret:long>");
+        assert_eq!(sm.redact("v=abc"), "v=<secret:short>");
+    }
+
+    #[test]
+    fn redact_without_secrets_returns_text_unchanged() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2")]));
+        assert_eq!(sm.redact("nothing here"), "nothing here");
+        assert_eq!(SecretMap::default().redact("keeps @x@"), "keeps @x@");
     }
 
     #[test]
@@ -501,7 +643,7 @@ mod tests {
             IndexMap::from([("key".into(), Value::String("@wifi_pass@".into()))]),
         );
         let secs = secrets(&[("wifi_pass", "secret123")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
 
         if let Section::Named(section) = &resolved.settings["wireless"]["radio0"] {
             assert_eq!(section.options["key"], "secret123");
@@ -518,7 +660,7 @@ mod tests {
             "wifi-iface",
             IndexMap::from([("key".into(), Value::String("@missing_secret@".into()))]),
         );
-        let err = resolve_secrets(root, &secrets(&[("other", "v")])).unwrap_err();
+        let err = resolve_secrets(root, &secrets(&[("other", "v")]), true).unwrap_err();
         assert!(format!("{err}").contains("missing_secret"));
     }
 
@@ -530,7 +672,7 @@ mod tests {
             "wifi-iface",
             IndexMap::from([("key".into(), Value::String("plain".into()))]),
         );
-        let resolved = resolve_secrets(root, &HashMap::new()).unwrap();
+        let resolved = resolve_secrets(root, &HashMap::new(), true).unwrap();
         if let Section::Named(section) = &resolved.settings["config"]["test"] {
             assert_eq!(section.section_type, "wifi-iface");
             assert_eq!(section.options["key"], "plain");
@@ -547,7 +689,7 @@ mod tests {
             "test",
             IndexMap::from([("key".into(), Value::String("@secret@".into()))]),
         );
-        let err = resolve_secrets(root, &HashMap::new()).unwrap_err();
+        let err = resolve_secrets(root, &HashMap::new(), true).unwrap_err();
         assert!(format!("{err}").contains("secret"));
     }
 
@@ -560,7 +702,7 @@ mod tests {
             IndexMap::from([("Port".into(), Value::String("@port@".into()))]),
         );
         let secs = secrets(&[("port", "22")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         if let Section::List(arr) = &resolved.settings["dropbear"]["dropbear"] {
             assert_eq!(arr[0].options["Port"], "22");
             assert_eq!(arr[0].section_type, "dropbear");
@@ -581,7 +723,7 @@ mod tests {
         };
 
         let secs = secrets(&[("repo_name", "custom")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         let feeds = resolved.package_sources.unwrap().opkg_feeds.unwrap();
         assert_eq!(feeds[0], "src/gz custom https://example.com");
     }
@@ -598,7 +740,7 @@ mod tests {
         };
 
         let secs = secrets(&[("repo_host", "downloads.openwrt.org")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         let repos = resolved.package_sources.unwrap().apk_repositories.unwrap();
         assert_eq!(repos[0], "https://downloads.openwrt.org/packages");
     }
@@ -610,7 +752,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("wan_user", "alice")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         assert_eq!(
             resolved.raw_uci.unwrap()[0],
             "uci set network.wan.username='alice'"
@@ -618,39 +760,46 @@ mod tests {
     }
 
     #[test]
-    fn resolve_secrets_file_text_content() {
-        let root = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/app/conf".into(),
-                content: FileContent::Text("token=@api_token@".into()),
-                executable: false,
-                checksum: None,
-            }]),
-            ..root(IndexMap::new())
-        };
+    fn resolve_file_secrets_interpolates_text_and_marks_it() {
+        let mut files = vec![crate::config::models::FileOp {
+            path: "/etc/app/conf".into(),
+            body: FileContent::Text("token=@api_token@".into()),
+            mode: None,
+            executable: false,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
         let secs = secrets(&[("api_token", "s3cr3t")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
-        match &resolved.files.unwrap()[0].content {
-            FileContent::Text(s) => assert_eq!(s, "token=s3cr3t"),
+        resolve_file_secrets(&mut files, &secs, true).unwrap();
+        assert!(
+            files[0].secret_bearing,
+            "an interpolated body must default to 0600"
+        );
+        match &files[0].body {
+            FileContent::Text(text) => assert_eq!(text, "token=s3cr3t"),
             other => panic!("expected Text, got {other:?}"),
         }
     }
 
     #[test]
-    fn resolve_secrets_file_base64_not_interpolated() {
-        // Base64 must not be interpolated — substitution would corrupt the encoded bytes.
-        let root = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/usr/bin/blob".into(),
-                content: FileContent::Base64("QG5vdF9hX3NlY3JldEA=".into()),
-                executable: true,
-                checksum: None,
-            }]),
-            ..root(IndexMap::new())
-        };
+    fn resolve_file_secrets_leaves_base64_alone() {
+        let mut files = vec![crate::config::models::FileOp {
+            path: "/usr/bin/blob".into(),
+            body: FileContent::Base64("QG5vdF9hX3NlY3JldEA=".into()),
+            mode: None,
+            executable: true,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
         let secs = secrets(&[("not_a_secret", "leaked")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
-        match &resolved.files.unwrap()[0].content {
+        resolve_file_secrets(&mut files, &secs, true).unwrap();
+        assert!(
+            !files[0].secret_bearing,
+            "base64 bodies are never interpolated"
+        );
+        match &files[0].body {
             FileContent::Base64(b64) => assert_eq!(b64, "QG5vdF9hX3NlY3JldEA="),
             other => panic!("expected Base64, got {other:?}"),
         }
@@ -663,7 +812,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("pubkey", "AAAAC3NzaC1lZDI1NTE5AAAAIExample")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         assert_eq!(
             resolved.ssh_keys[0],
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
@@ -733,8 +882,6 @@ mod tests {
 
     #[test]
     fn load_secrets_same_key_same_value_ok() {
-        // Same key with identical value across files is an idempotent merge, not a
-        // conflict: must succeed and keep the value.
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("a.json"), r#"{"key": "same_val"}"#).unwrap();
         fs::write(dir.path().join("b.json"), r#"{"key": "same_val"}"#).unwrap();
@@ -744,8 +891,7 @@ mod tests {
 
     #[test]
     fn load_secrets_nested_conflict_errors() {
-        // Nested objects: db.password differs across files -> fully-qualified id
-        // 'db.password' must conflict and surface in the error.
+        // The error must carry the fully-qualified id, `db.password`.
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join("a.json"),
@@ -764,18 +910,15 @@ mod tests {
             msg.contains("db.password"),
             "expected qualified id, got: {msg}"
         );
-        // Secret plaintext must never leak into the error.
         assert!(!msg.contains("secret_a"), "plaintext leaked: {msg}");
         assert!(!msg.contains("secret_b"), "plaintext leaked: {msg}");
     }
 
-    // The conflict-detection logic lives in insert_secrets and is shared by both
-    // load_secrets_dir and decrypt_sops_mem. These tests pin its semantics without
-    // requiring the sops/age binaries (which may be absent in CI).
+    // insert_secrets backs both load_secrets_dir and decrypt_sops_mem; these
+    // tests pin its semantics without the sops/age binaries.
 
     #[test]
     fn insert_secrets_same_key_same_value_ok() {
-        // Same id with identical value across files -> no conflict (idempotent merge).
         let mut secrets = HashMap::new();
         let mut id_path = Vec::new();
         insert_secrets(
@@ -814,15 +957,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "key");
-        // Secret plaintext must never appear in the returned id.
         assert!(!err.contains('a'));
         assert!(!err.contains('b'));
     }
 
     #[test]
     fn insert_secrets_nested_conflict_errors() {
-        // Two files both define db.password with different values, nested under
-        // different top-level objects -> the fully-qualified id must conflict.
         let mut secrets = HashMap::new();
         let mut id_path = Vec::new();
         insert_secrets(
@@ -890,7 +1030,6 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
 
-        // Encrypt two files that share a key but disagree on the value.
         let plain_a = dir.path().join("a.json");
         fs::write(&plain_a, r#"{"key": "val_a"}"#).unwrap();
         let enc_a = dir.path().join("a.enc.json");
@@ -939,7 +1078,6 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        // The decryption child process inherits this to locate the age key.
         unsafe {
             std::env::set_var("SOPS_AGE_KEY_FILE", key_file.to_str().unwrap());
         }
@@ -966,7 +1104,6 @@ mod tests {
             msg.contains("key"),
             "expected key name in error, got: {msg}"
         );
-        // Ensure secret plaintext never leaks into the error.
         assert!(!msg.contains("val_a"), "plaintext leaked: {msg}");
         assert!(!msg.contains("val_b"), "plaintext leaked: {msg}");
     }
@@ -1019,15 +1156,14 @@ mod tests {
 
     #[test]
     fn unclosed_marker_passthrough() {
-        let s = interpolate_secrets("my@unclosed", &HashMap::new()).unwrap();
+        let s = interpolate_secrets("my@unclosed", &HashMap::new(), true).unwrap();
         assert_eq!(s.as_ref(), "my@unclosed");
 
-        let err = interpolate_secrets("has@in@middle@here", &HashMap::new()).unwrap_err();
+        let err = interpolate_secrets("has@in@middle@here", &HashMap::new(), true).unwrap_err();
         let msg = format!("{err}");
-        // The error must name the referenced secret and explain it is missing —
-        // not a vague substring match that could pass on any message containing "in".
+        // Match the full sentence: "in" alone would pass on many messages.
         assert!(
-            msg.contains("Tried to use secret in, but no secret with this name specified."),
+            msg.contains("No secret named 'in' is defined"),
             "expected missing-secret error, got: {msg}"
         );
     }
@@ -1060,7 +1196,6 @@ mod tests {
             "expected conflict error, got: {msg}"
         );
         assert!(msg.contains("wifi_pass"), "expected key name, got: {msg}");
-        // Plaintext values must never leak into the error message.
         assert!(!msg.contains("'s3cr3t'"), "plaintext leaked: {msg}");
         assert!(!msg.contains("'other'"), "plaintext leaked: {msg}");
     }
