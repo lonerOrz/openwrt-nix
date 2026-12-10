@@ -79,6 +79,16 @@ A section left out of `settings` stays on the target. To delete one, name it in 
 }
 ```
 
+## Restarting services
+
+`reload_config` covers most changes. List a service here when it needs a full restart.
+
+```nix
+{
+  uci.restartServices = [ "tinc" ];
+}
+```
+
 ## Raw UCI commands
 
 ```nix

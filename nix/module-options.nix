@@ -86,6 +86,16 @@
       type = lib.types.listOf lib.types.str;
       description = "Named sections to delete as 'config.section'; guarded, so a second deploy is a no-op.";
     };
+    restartServices = lib.mkOption {
+      default = [ ];
+      type = lib.types.listOf lib.types.str;
+      description = "Init scripts to restart after the config is applied.";
+    };
+    rootPasswordSecret = lib.mkOption {
+      default = null;
+      type = lib.types.nullOr lib.types.str;
+      description = "Secret key holding the root password; defaults to 'root_password'.";
+    };
     files = lib.mkOption {
       default = [ ];
       type = lib.types.listOf (
@@ -108,7 +118,7 @@
             source = lib.mkOption {
               default = null;
               type = lib.types.nullOr lib.types.path;
-              description = "File to read the body from. Binary content is base64-encoded; mutually exclusive with content and base64.";
+              description = "File or directory to read the body from. Binary content is base64-encoded; a directory replaces `path` wholesale. Mutually exclusive with content and base64.";
             };
             checksum = lib.mkOption {
               default = null;

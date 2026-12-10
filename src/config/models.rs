@@ -21,6 +21,12 @@ pub struct Root {
     /// Named sections to delete, as `config.section`; the guard makes it idempotent.
     #[serde(default, rename = "remove")]
     pub remove: Option<Vec<String>>,
+    /// Init scripts to restart after the config is applied.
+    #[serde(default, rename = "restartServices")]
+    pub restart_services: Option<Vec<String>>,
+    /// Secret key holding the root password; defaults to `root_password`.
+    #[serde(default, rename = "rootPasswordSecret")]
+    pub root_password_secret: Option<String>,
     #[serde(default, rename = "files")]
     pub files: Option<Vec<File>>,
 }
@@ -113,6 +119,8 @@ impl std::fmt::Debug for Root {
                     .map(|r| format!("<{} redacted>", r.len())),
             )
             .field("remove", &self.remove)
+            .field("restart_services", &self.restart_services)
+            .field("root_password_secret", &self.root_password_secret)
             .field(
                 "files",
                 &self
@@ -284,6 +292,9 @@ pub struct File {
     /// Set by interpolation; never read from the JSON.
     #[serde(skip)]
     pub secret_bearing: bool,
+    /// Set when `source` was a directory: wipe `path` before writing its children.
+    #[serde(skip)]
+    pub replace_dir: bool,
 }
 
 impl File {
@@ -313,6 +324,7 @@ impl std::fmt::Debug for File {
             .field("checksum", &self.checksum)
             .field("mode", &self.mode)
             .field("secret_bearing", &self.secret_bearing)
+            .field("replace_dir", &self.replace_dir)
             .finish()
     }
 }
@@ -439,6 +451,8 @@ mod tests {
             secrets: None,
             raw_uci: Some(vec!["uci set network.lan.key='ANOTHER_SECRET'".into()]),
             remove: None,
+            restart_services: None,
+            root_password_secret: None,
             files: Some(vec![File {
                 path: "/etc/secret.conf".into(),
                 content: FileContent::Text("LEAKED_FILE_BODY".into()),
@@ -447,6 +461,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
         };
 
@@ -504,6 +519,7 @@ mod tests {
             source: None,
             mode: None,
             secret_bearing: false,
+            replace_dir: false,
         };
         let file_dbg = format!("{file:?}");
         assert!(

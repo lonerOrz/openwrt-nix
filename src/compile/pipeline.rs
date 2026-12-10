@@ -3,12 +3,12 @@ use crate::compile::secrets::SecretMap;
 use crate::compile::secrets::{
     SecretPolicy, decrypt_sops_mem, load_secrets_dir, merge_secrets, resolve_secrets,
 };
-use crate::config::models::{FileContent, PkgBackend, Root};
+use crate::config::models::{File, FileContent, PkgBackend, Root};
 use crate::config::validation::validate_root;
 use crate::utils::error::ConfigError;
 use crate::utils::helpers::base64_encode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct CompiledConfig {
     /// UCI operations (typed sections, rawUci) only — no package-manager commands.
@@ -132,13 +132,16 @@ pub fn compile_config(
 
 /// Replace each `source` with the file's bytes, so validation and rendering see
 /// a plain `content`. A relative path resolves against the JSON's directory.
+/// A directory `source` expands into one entry per file plus a wipe marker.
 fn resolve_file_sources(root: &mut Root, json_path: &Path) -> Result<(), ConfigError> {
-    let Some(files) = root.files.as_mut() else {
+    let Some(files) = root.files.take() else {
         return Ok(());
     };
     let base = json_path.parent().unwrap_or_else(|| Path::new("."));
-    for (i, file) in files.iter_mut().enumerate() {
+    let mut out = Vec::with_capacity(files.len());
+    for (i, mut file) in files.into_iter().enumerate() {
         let Some(source) = file.source.take() else {
+            out.push(file);
             continue;
         };
         let occupied = match &file.content {
@@ -151,18 +154,115 @@ fn resolve_file_sources(root: &mut Root, json_path: &Path) -> Result<(), ConfigE
             )));
         }
         let path = base.join(&source);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            ConfigError::Validation(format!(
-                "files[{i}].source '{}' cannot be read: {e}",
-                path.display()
-            ))
-        })?;
-        file.content = match String::from_utf8(bytes) {
-            Ok(text) => FileContent::Text(text),
-            Err(e) => FileContent::Base64(base64_encode(e.as_bytes())),
-        };
+        let meta = std::fs::metadata(&path).map_err(|e| read_error(i, &path, e))?;
+        if meta.is_dir() {
+            out.extend(expand_dir(i, &file, &path)?);
+        } else {
+            let bytes = std::fs::read(&path).map_err(|e| read_error(i, &path, e))?;
+            file.content = content_of(bytes);
+            out.push(file);
+        }
+    }
+    root.files = Some(out);
+    Ok(())
+}
+
+/// Top-level paths a directory `source` must never replace.
+const PROTECTED_REPLACE: &[&str] = &[
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/etc/config",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/media",
+    "/mnt",
+    "/opt",
+    "/overlay",
+    "/proc",
+    "/rom",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/var",
+];
+
+/// A directory `source` replaces `path` with `rm -rf`, so the target is checked
+/// against the paths a config must never wipe.
+fn expand_dir(index: usize, file: &File, dir: &Path) -> Result<Vec<File>, ConfigError> {
+    let trimmed = file.path.trim_end_matches('/');
+    if !file.path.starts_with('/')
+        || trimmed.is_empty()
+        || PROTECTED_REPLACE.contains(&trimmed)
+        || trimmed.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err(ConfigError::Validation(format!(
+            "files[{index}].source is a directory, so `path` is replaced wholesale; \
+             '{}' is not an allowed target",
+            file.path
+        )));
+    }
+    if file.checksum.is_some() {
+        return Err(ConfigError::Validation(format!(
+            "files[{index}] sets `checksum` on a directory `source`"
+        )));
+    }
+
+    let mut paths = Vec::new();
+    collect_files(dir, &mut paths).map_err(|e| read_error(index, dir, e))?;
+
+    let mut wipe = file.clone();
+    wipe.content = FileContent::Text(String::new());
+    wipe.checksum = None;
+    wipe.replace_dir = true;
+    let mut out = vec![wipe];
+
+    let root = file.path.trim_end_matches('/');
+    for path in paths {
+        let rel = path.strip_prefix(dir).expect("walked under dir");
+        let bytes = std::fs::read(&path).map_err(|e| read_error(index, &path, e))?;
+        let mut child = file.clone();
+        child.path = format!("{root}/{}", rel.to_string_lossy());
+        child.content = content_of(bytes);
+        child.checksum = None;
+        out.push(child);
+    }
+    Ok(out)
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
     }
     Ok(())
+}
+
+fn content_of(bytes: Vec<u8>) -> FileContent {
+    match String::from_utf8(bytes) {
+        Ok(text) => FileContent::Text(text),
+        Err(e) => FileContent::Base64(base64_encode(e.as_bytes())),
+    }
+}
+
+fn read_error(index: usize, path: &Path, err: std::io::Error) -> ConfigError {
+    ConfigError::Validation(format!(
+        "files[{index}].source '{}' cannot be read: {err}",
+        path.display()
+    ))
 }
 
 fn raw_uci_config_name(line: &str) -> Option<&str> {
@@ -370,6 +470,64 @@ mod tests {
             files[0].content,
             crate::config::models::FileContent::Base64("AP8=".into())
         );
+    }
+
+    #[test]
+    fn directory_source_expands_into_a_wipe_and_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("a.txt"), "A").unwrap();
+        std::fs::write(tree.join("sub/b.bin"), [0x00u8, 0xff]).unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/app","source":"tree"}]}"#,
+        )
+        .unwrap();
+
+        let out = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        let files = out.resolved_root.files.unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["/etc/app", "/etc/app/a.txt", "/etc/app/sub/b.bin"]);
+        assert!(files[0].replace_dir, "the first entry wipes the target");
+        assert_eq!(files[1].content, FileContent::Text("A".into()));
+        assert_eq!(files[2].content, FileContent::Base64("AP8=".into()));
+        assert!(!files[1].replace_dir && !files[2].replace_dir);
+    }
+
+    #[test]
+    fn directory_source_rejects_a_protected_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("x"), "x").unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc","source":"tree"}]}"#,
+        )
+        .unwrap();
+
+        let err = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
+        assert!(format!("{err}").contains("not an allowed target"), "{err}");
+    }
+
+    #[test]
+    fn directory_source_rejects_a_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("x"), "x").unwrap();
+        let json = dir.path().join("uci.json");
+        std::fs::write(
+            &json,
+            r#"{"packageManager":"opkg","settings":{},"files":[{"path":"/etc/app","source":"tree","checksum":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}]}"#,
+        )
+        .unwrap();
+
+        let err = compile_config(&json, None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
+        assert!(format!("{err}").contains("checksum"), "{err}");
     }
 
     #[test]

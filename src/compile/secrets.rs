@@ -456,6 +456,8 @@ mod tests {
             secrets: None,
             raw_uci: None,
             remove: None,
+            restart_services: None,
+            root_password_secret: None,
             files: None,
         }
     }
@@ -762,6 +764,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
             ..root(IndexMap::new())
         };
@@ -789,6 +792,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
             ..root(IndexMap::new())
         };

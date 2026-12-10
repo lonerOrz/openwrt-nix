@@ -8,27 +8,38 @@ use crate::utils::helpers::shell_quote;
 
 use crate::config::models::Root;
 
-fn reload_commands(modified: &[String], service_map: &BTreeMap<String, String>) -> String {
-    if modified.is_empty() {
-        return "if [ -x /sbin/reload_config ]; then /sbin/reload_config; fi\n".to_string();
-    }
-
+fn reload_commands(
+    modified: &[String],
+    service_map: &BTreeMap<String, String>,
+    restarts: &[String],
+) -> String {
     let mut out = String::with_capacity(512);
-    out.push_str("if [ -x /sbin/reload_config ]; then /sbin/reload_config; else\n");
+    if modified.is_empty() {
+        out.push_str("if [ -x /sbin/reload_config ]; then /sbin/reload_config; fi\n");
+    } else {
+        out.push_str("if [ -x /sbin/reload_config ]; then /sbin/reload_config; else\n");
+        let mut seen = HashSet::new();
+        for config in modified {
+            let cmd = service_map
+                .get(config)
+                .cloned()
+                .unwrap_or_else(|| format!("/etc/init.d/{config} reload"));
+            if seen.insert(cmd.clone()) {
+                let bin = cmd.split_whitespace().next().unwrap_or(&cmd);
+                out.push_str(&format!("  if [ -x {bin} ]; then {cmd}; fi\n"));
+            }
+        }
+        out.push_str("fi\n");
+    }
 
     let mut seen = HashSet::new();
-    for config in modified {
-        let cmd = service_map
-            .get(config)
-            .cloned()
-            .unwrap_or_else(|| format!("/etc/init.d/{config} reload"));
-
-        if seen.insert(cmd.clone()) {
-            let bin = cmd.split_whitespace().next().unwrap_or(&cmd);
-            out.push_str(&format!("  [ -x {bin} ] && {cmd}\n"));
+    for name in restarts {
+        if seen.insert(name) {
+            out.push_str(&format!(
+                "if [ -x /etc/init.d/{name} ]; then /etc/init.d/{name} restart; fi\n"
+            ));
         }
     }
-    out.push_str("fi\n");
     out
 }
 
@@ -173,7 +184,14 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     if *verbose {
         script.push_str("set -x\n");
     }
+    script.push_str("_nuci_stage=start\n");
+    // Report the stage that aborted, so a failure without `--verbose` still says
+    // where it happened. Subshells do not inherit this trap.
+    script.push_str(
+        "trap 'st=$?; if [ \"$st\" -ne 0 ]; then echo \"nuci: stage $_nuci_stage failed (exit $st)\" >&2; fi' EXIT\n",
+    );
     let stage = |script: &mut String, name: &str| {
+        script.push_str(&format!("_nuci_stage={name}\n"));
         if *verbose {
             script.push_str(&format!("echo '[nuci] stage: {name}'\n"));
         }
@@ -186,7 +204,11 @@ pub fn build_remote_script(input: &RenderInput) -> String {
         &render_ssh_keys(&root.ssh_keys, deployer_key.as_deref()),
     );
 
-    if let Some(pwd) = secrets.get("root_password") {
+    let password_key = root
+        .root_password_secret
+        .as_deref()
+        .unwrap_or("root_password");
+    if let Some(pwd) = secrets.get(password_key) {
         stage(&mut script, "root-password");
         push_guarded(&mut script, *verbose, &render_root_password(pwd));
     }
@@ -210,7 +232,11 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     script.push_str(&boot_rollback_hook());
     // Arm the watchdog before applying: it reverts only when the "apply done"
     // sentinel is absent, so a mid-apply abort or SSH drop rolls back.
-    let reload_cmds = reload_commands(managed_configs, service_map);
+    let reload_cmds = reload_commands(
+        managed_configs,
+        service_map,
+        root.restart_services.as_deref().unwrap_or_default(),
+    );
     script.push_str(&arm_watchdog(&reload_cmds, *watchdog_timeout));
     push_guarded(&mut script, *verbose, uci_commands);
     // UCI apply completed. Mark it so the watchdog won't revert a good config.
@@ -232,7 +258,7 @@ mod tests {
 
     #[test]
     fn reload_empty_configs_skips_else() {
-        let out = reload_commands(&[], &BTreeMap::new());
+        let out = reload_commands(&[], &BTreeMap::new(), &[]);
         assert_eq!(
             out,
             "if [ -x /sbin/reload_config ]; then /sbin/reload_config; fi\n"
@@ -242,7 +268,7 @@ mod tests {
 
     #[test]
     fn reload_single_config() {
-        let out = reload_commands(&["dropbear".into()], &BTreeMap::new());
+        let out = reload_commands(&["dropbear".into()], &BTreeMap::new(), &[]);
         assert!(out.contains("/etc/init.d/dropbear reload"));
         assert!(!out.contains("network restart"));
     }
@@ -251,7 +277,7 @@ mod tests {
     fn reload_uses_dynamic_map() {
         let mut map = BTreeMap::new();
         map.insert("dhcp".into(), "/etc/init.d/dnsmasq reload".into());
-        let out = reload_commands(&["dhcp".into()], &map);
+        let out = reload_commands(&["dhcp".into()], &map, &[]);
         assert!(out.contains("/etc/init.d/dnsmasq reload"));
         assert!(!out.contains("/etc/init.d/dhcp reload"));
     }
@@ -261,19 +287,19 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("network".into(), "/etc/init.d/network restart".into());
         map.insert("wireless".into(), "/etc/init.d/network restart".into());
-        let out = reload_commands(&["network".into(), "wireless".into()], &map);
+        let out = reload_commands(&["network".into(), "wireless".into()], &map, &[]);
         assert_eq!(out.matches("network restart").count(), 1);
     }
 
     #[test]
     fn reload_fallback_to_generic_initd() {
-        let out = reload_commands(&["custom-svc".into()], &BTreeMap::new());
+        let out = reload_commands(&["custom-svc".into()], &BTreeMap::new(), &[]);
         assert!(out.contains("/etc/init.d/custom-svc reload"));
     }
 
     #[test]
     fn reload_nonempty_keeps_primary_reload_config_branch() {
-        let out = reload_commands(&["network".into()], &BTreeMap::new());
+        let out = reload_commands(&["network".into()], &BTreeMap::new(), &[]);
         assert!(out.starts_with("if [ -x /sbin/reload_config ]; then /sbin/reload_config; else"));
         assert!(out.contains("/etc/init.d/network reload"));
         assert!(out.trim_end().ends_with("fi"));
@@ -328,6 +354,71 @@ mod tests {
             "rc.d symlink not removed"
         );
     }
+    #[test]
+    fn restart_services_append_guarded_restarts() {
+        let out = reload_commands(
+            &["network".into()],
+            &BTreeMap::new(),
+            &["tinc".into(), "tinc".into()],
+        );
+        assert!(out.contains("reload_config"), "{out}");
+        assert_eq!(
+            out.matches("if [ -x /etc/init.d/tinc ]; then /etc/init.d/tinc restart; fi")
+                .count(),
+            1,
+            "one guarded restart per service:\n{out}"
+        );
+    }
+
+    #[test]
+    fn root_password_uses_the_configured_secret_key() {
+        let json = r#"{"packageManager":"opkg","settings":{},"rootPasswordSecret":"pw"}"#;
+        let root: crate::config::models::Root = serde_json::from_str(json).unwrap();
+        let secrets = SecretMap::new(
+            [("pw".to_string(), "hunter2".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: String::new(),
+            package_commands: String::new(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: false,
+        });
+        assert!(script.contains("root:hunter2"), "{script}");
+    }
+
+    #[test]
+    fn failing_stage_is_reported_on_exit() {
+        let (root, secrets) = root_with_secret();
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: String::new(),
+            package_commands: String::new(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: false,
+        });
+        let head: Vec<&str> = script.lines().take(3).collect();
+        let probe = format!("{}\n_nuci_stage=packages\nfalse\n", head.join("\n"));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&probe)
+            .output()
+            .expect("run sh");
+        assert!(!out.status.success(), "probe must fail");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("stage packages failed"), "{err}");
+    }
+
     #[test]
     fn verbose_emits_stage_markers_and_set_x() {
         let json = r#"{

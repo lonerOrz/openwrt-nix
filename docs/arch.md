@@ -17,7 +17,7 @@ Nix config ──► uci.json ──► nuci CLI ──► SSH ──► OpenWrt
 3. Back up `/etc/config` to `/etc/.uci-rollback-backup` and arm the rollback watchdog.
 4. Apply the UCI commands, committing after each config.
 5. Touch `/tmp/.nuci-deploy-ok`. From here the watchdog will not roll back.
-6. Reload services in the background.
+6. Reload services in the background, then restart the ones listed in `restartServices`.
 7. Reconnect over SSH and kill the watchdog.
 
 The sentinel and the reconnect kill cover different failures. The sentinel stops a rollback after a completed apply. The kill stops one after a successful reconnect. If the session dies before either, the watchdog restores the backup when it times out.

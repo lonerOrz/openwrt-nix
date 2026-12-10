@@ -11,13 +11,15 @@
 
 ## Core
 
-| Option                | Type                    | Default  | Description                                                                                                                                                |
-| --------------------- | ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `uci.packageManager`  | `enum [ "opkg" "apk" ]` | `"opkg"` | Package manager backend. Use apk on OpenWrt 25.12+, opkg on older releases.                                                                                |
-| `uci.watchdogTimeout` | `int`                   | `60`     | Rollback watchdog timeout in seconds.                                                                                                                      |
-| `uci.verbose`         | `bool`                  | `false`  | Pass `--verbose` to `deploy` (stage banners and remote `set -x`). A CLI `-v` takes precedence.                                                             |
-| `uci.port`            | `nullOr int`            | `null`   | SSH port injected into `deploy`. Transport only; `compile` and `diff` ignore it. A CLI `--port` takes precedence.                                          |
-| `uci.identity`        | `nullOr str`            | `null`   | SSH identity path injected as `--identity`, shell-quoted. A string rather than a path, so the key stays out of the Nix store. A CLI `-i` takes precedence. |
+| Option                   | Type                    | Default  | Description                                                                                                                                                |
+| ------------------------ | ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uci.packageManager`     | `enum [ "opkg" "apk" ]` | `"opkg"` | Package manager backend. Use apk on OpenWrt 25.12+, opkg on older releases.                                                                                |
+| `uci.watchdogTimeout`    | `int`                   | `60`     | Rollback watchdog timeout in seconds.                                                                                                                      |
+| `uci.verbose`            | `bool`                  | `false`  | Pass `--verbose` to `deploy` (stage banners and remote `set -x`). A CLI `-v` takes precedence.                                                             |
+| `uci.port`               | `nullOr int`            | `null`   | SSH port injected into `deploy`. Transport only; `compile` and `diff` ignore it. A CLI `--port` takes precedence.                                          |
+| `uci.restartServices`    | `listOf str`            | `[]`     | Init scripts to restart after the config is applied, e.g. `[ "network" ]`.                                                                                 |
+| `uci.rootPasswordSecret` | `nullOr str`            | `null`   | Secret key holding the root password. Defaults to `root_password`.                                                                                         |
+| `uci.identity`           | `nullOr str`            | `null`   | SSH identity path injected as `--identity`, shell-quoted. A string rather than a path, so the key stays out of the Nix store. A CLI `-i` takes precedence. |
 
 ## UCI configuration
 
@@ -61,6 +63,8 @@ An `sshKeys` entry may carry an OpenSSH `command="..."` restriction, but the val
 | `mode`       | `nullOr str`  | `null`   | Octal permissions, e.g. `"0600"`. Defaults to `0600` for a body filled by `@name@`, `0755` when `executable`, else `0644`. |
 
 Each file is written to `<path>.tmp`, created `0600` and widened to the target mode afterwards, so a secret body is never briefly world-readable. `base64` payloads are checked before connecting, so an undecodable body cannot fail on the target.
+
+A directory `source` replaces `path` wholesale: the target is removed with `rm -rf` and every file under `source` is written back. Because that deletes, `path` must be an absolute path below a top-level directory, and `/`, `/etc`, `/etc/config`, `/usr`, `/var` and the other system roots are rejected.
 
 ## Secrets and raw commands
 

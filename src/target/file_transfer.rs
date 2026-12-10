@@ -11,6 +11,10 @@ use crate::utils::error::ConfigError;
 pub fn render_file_block(files: &[File]) -> String {
     let mut script = String::new();
     for (i, file) in files.iter().enumerate() {
+        if file.replace_dir {
+            script.push_str(&format!("rm -rf {}\n", shell_quote(&file.path)));
+            continue;
+        }
         let dest = &file.path;
         let dir = Path::new(dest).parent().unwrap_or_else(|| Path::new("/"));
         let dir_str = dir.to_string_lossy();
@@ -153,7 +157,18 @@ mod tests {
             source: None,
             mode: None,
             secret_bearing: false,
+            replace_dir: false,
         }
+    }
+
+    #[test]
+    fn replace_dir_emits_rm_rf_and_nothing_else() {
+        let f = File {
+            path: "/etc/app".into(),
+            replace_dir: true,
+            ..Default::default()
+        };
+        assert_eq!(render_file_block(&[f]), "rm -rf '/etc/app'\n");
     }
 
     #[test]

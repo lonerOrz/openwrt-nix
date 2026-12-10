@@ -74,6 +74,8 @@
           sshKeys
           rawUci
           remove
+          restartServices
+          rootPasswordSecret
           ;
         files = filesJson;
       };

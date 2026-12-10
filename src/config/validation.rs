@@ -299,6 +299,28 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
         }
     }
 
+    if let Some(services) = &root.restart_services {
+        for (i, name) in services.iter().enumerate() {
+            if !is_valid_config_name(name) {
+                return Err(super::super::utils::error::ConfigError::Validation(
+                    format!(
+                        "restartServices[{i}] must be an init script name ([a-zA-Z0-9_-]), got: {name}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(key) = &root.root_password_secret
+        && (key.is_empty() || key.chars().any(char::is_whitespace))
+    {
+        return Err(super::super::utils::error::ConfigError::Validation(
+            format!(
+                "rootPasswordSecret must be a non-empty secret key without whitespace, got: {key:?}"
+            ),
+        ));
+    }
+
     validate_remove(root)?;
     Ok(())
 }
@@ -399,6 +421,8 @@ mod tests {
             secrets: None,
             raw_uci: None,
             remove: None,
+            restart_services: None,
+            root_password_secret: None,
             files: None,
         }
     }
@@ -501,6 +525,28 @@ mod tests {
             }]);
             assert_rejects(&root, "not valid base64");
         }
+    }
+
+    #[test]
+    fn restart_services_must_be_init_script_names() {
+        let mut root = empty_root();
+        root.restart_services = Some(vec!["network".into(), "custom-svc".into()]);
+        assert!(validate_root(&root).is_ok());
+
+        root.restart_services = Some(vec!["bad name".into()]);
+        assert_rejects(&root, "restartServices[0]");
+    }
+
+    #[test]
+    fn root_password_secret_must_be_a_key() {
+        let mut root = empty_root();
+        root.root_password_secret = Some("pw".into());
+        assert!(validate_root(&root).is_ok());
+
+        root.root_password_secret = Some(String::new());
+        assert_rejects(&root, "rootPasswordSecret");
+        root.root_password_secret = Some("a b".into());
+        assert_rejects(&root, "rootPasswordSecret");
     }
 
     #[test]
@@ -795,6 +841,7 @@ mod tests {
             source: None,
             mode: None,
             secret_bearing: false,
+            replace_dir: false,
         }]);
         root
     }
@@ -868,6 +915,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
             ..empty_root()
         };
@@ -882,6 +930,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
             ..empty_root()
         };
@@ -896,6 +945,7 @@ mod tests {
                 source: None,
                 mode: None,
                 secret_bearing: false,
+                replace_dir: false,
             }]),
             ..empty_root()
         };
