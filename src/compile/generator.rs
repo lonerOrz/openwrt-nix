@@ -1,14 +1,14 @@
-use crate::config::models::{PackageSources, PkgBackend, Section};
+use crate::config::models::{PackageSources, PkgBackend};
 use crate::config::package::{PackageAction, RemotePath};
+use crate::shell::{push_escaped_single_quotes, quote};
 use crate::utils::error::ConfigError;
-use crate::utils::helpers::{extract_package_name, push_escaped_single_quotes, shell_quote};
-use indexmap::IndexMap;
+use crate::utils::helpers::extract_package_name;
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
 impl PkgBackend {
     pub(crate) fn is_installed_cmd(&self, pkg: &str) -> String {
-        let quoted = shell_quote(pkg);
+        let quoted = quote(pkg);
         match self {
             PkgBackend::Opkg => {
                 format!("opkg status {quoted} 2>/dev/null | grep -q 'Status:.*installed'")
@@ -19,7 +19,7 @@ impl PkgBackend {
 
     pub(crate) fn install_expr(&self, pkgs: &[String]) -> String {
         debug_assert!(!pkgs.is_empty());
-        let quoted: Vec<String> = pkgs.iter().map(|p| shell_quote(p)).collect();
+        let quoted: Vec<String> = pkgs.iter().map(|p| quote(p)).collect();
         match self {
             PkgBackend::Opkg => format!(
                 "if [ \"$NEED_INSTALL\" = true ]; then\n\
@@ -46,7 +46,7 @@ impl PkgBackend {
 
     pub(crate) fn remove_expr(&self, pkgs: &[String]) -> String {
         debug_assert!(!pkgs.is_empty());
-        let quoted: Vec<String> = pkgs.iter().map(|p| shell_quote(p)).collect();
+        let quoted: Vec<String> = pkgs.iter().map(|p| quote(p)).collect();
         match self {
             PkgBackend::Opkg => format!(
                 "if [ \"$NEED_REMOVE\" = true ]; then\n\
@@ -75,7 +75,7 @@ impl PkgBackend {
     /// post-install check catches a silent non-registering install.
     pub(crate) fn local_install_block(&self, pkg_name: &str, remote: &RemotePath) -> String {
         let probe = self.is_installed_cmd(pkg_name);
-        let path = shell_quote(remote.as_str());
+        let path = quote(remote.as_str());
         match self {
             PkgBackend::Opkg => format!(
                 "\nif ! {probe}; then\n    opkg install {path}\nfi\n\
@@ -146,13 +146,6 @@ fn resolve_feeds(
             Ok(sources.apk_repositories.clone())
         }
     }
-}
-
-pub(crate) fn serialize_uci(
-    writer: &mut String,
-    configs: &IndexMap<String, IndexMap<String, Section>>,
-) -> Result<(), ConfigError> {
-    crate::compile::uci::compile_and_render(writer, configs)
 }
 
 pub(crate) fn serialize_package_management(
@@ -260,8 +253,9 @@ pub(crate) fn serialize_package_management(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::uci::render_wipe;
+    use crate::compile::uci::{compile_and_render, render_wipe};
     use crate::config::models::{Section, SectionData};
+    use indexmap::IndexMap;
     use serde_json::Value;
 
     fn wipe(config: &str, ty: &str) -> String {
@@ -286,7 +280,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("if uci -q get network.lan; then uci -q delete network.lan; fi"));
         assert!(w.contains("set network.lan=interface"));
@@ -316,7 +310,7 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("add dropbear dropbear"));
         assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
@@ -327,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_uci_emits_discrete_commands() {
+    fn renders_discrete_commands() {
         let mut configs = IndexMap::new();
         let mut sections = IndexMap::new();
         let mut options = IndexMap::new();
@@ -342,7 +336,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         let lines: Vec<&str> = w.lines().collect();
         let set_line = lines
@@ -377,7 +371,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
         assert!(w.contains("if uci -q get network.lan; then uci -q delete network.lan; fi"));
     }
 
@@ -401,7 +395,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains(wipe("firewall", "rule").as_str()));
         assert!(w.contains(wipe("firewall", "redirect").as_str()));
@@ -435,7 +429,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@rule[0]"));
         assert!(w.contains("set firewall.@redirect[0]"));
@@ -467,7 +461,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@redirect[0]"));
         assert!(w.contains("set firewall.@rule[0]"));
@@ -494,7 +488,7 @@ mod tests {
         configs.insert("firewall".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains("set firewall.@rule[0]"));
         assert!(w.contains("set firewall.@rule[1]"));
@@ -531,9 +525,9 @@ mod tests {
         };
 
         let mut a = String::new();
-        serialize_uci(&mut a, &build()).unwrap();
+        compile_and_render(&mut a, &build()).unwrap();
         let mut b = String::new();
-        serialize_uci(&mut b, &build()).unwrap();
+        compile_and_render(&mut b, &build()).unwrap();
         assert_eq!(a, b);
     }
 
@@ -561,7 +555,7 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert_eq!(w.matches("add dropbear dropbear").count(), 2);
         assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
@@ -584,7 +578,7 @@ mod tests {
         configs.insert("network".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains(wipe("network", "interface").as_str()));
         assert!(w.contains("add network interface"));
@@ -806,7 +800,7 @@ mod tests {
         configs.insert("dropbear".into(), sections);
 
         let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
+        compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains(wipe("dropbear", "dropbear").as_str()));
         let add_count = w.matches("add dropbear dropbear").count();

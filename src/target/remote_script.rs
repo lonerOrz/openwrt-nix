@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use crate::compile::secrets::SecretMap;
-use crate::utils::helpers::shell_quote;
+use crate::shell::{delimiter, guard, quote};
 
-use crate::config::models::Root;
+use crate::config::models::{FileOp, Root};
 
 fn reload_commands(
     modified: &[String],
@@ -26,7 +26,7 @@ fn reload_commands(
                 .unwrap_or_else(|| format!("/etc/init.d/{config} reload"));
             if seen.insert(cmd.clone()) {
                 let bin = cmd.split_whitespace().next().unwrap_or(&cmd);
-                out.push_str(&format!("  if [ -x {bin} ]; then {cmd}; fi\n"));
+                out.push_str(&format!("  {}\n", guard(&format!("[ -x {bin} ]"), &cmd)));
             }
         }
         out.push_str("fi\n");
@@ -36,7 +36,11 @@ fn reload_commands(
     for name in restarts {
         if seen.insert(name) {
             out.push_str(&format!(
-                "if [ -x /etc/init.d/{name} ]; then /etc/init.d/{name} restart; fi\n"
+                "{}\n",
+                guard(
+                    &format!("[ -x /etc/init.d/{name} ]"),
+                    &format!("/etc/init.d/{name} restart")
+                )
             ));
         }
     }
@@ -46,20 +50,22 @@ fn reload_commands(
 /// Installs `S15nuci_rollback`, restoring `/etc/config` on next boot when a
 /// rollback is pending.
 fn boot_rollback_hook() -> String {
-    let mut s = String::from("cp -a /etc/config /etc/.uci-rollback-backup\n");
-    s.push_str("mkdir -p /etc/init.d /etc/rc.d\n");
-    s.push_str("cat > /etc/init.d/nuci_rollback <<'BOOT_EOF'\n");
-    s.push_str("#!/bin/sh\n");
-    s.push_str("if [ \"$1\" = \"boot\" ] || [ \"$1\" = \"start\" ] || [ \"$1\" = \"\" ]; then\n");
-    s.push_str("    if [ -d /etc/.uci-rollback-backup ]; then\n");
-    s.push_str("        cp -a /etc/.uci-rollback-backup/* /etc/config/\n");
-    s.push_str("        rm -rf /etc/.uci-rollback-backup\n");
-    s.push_str("    fi\n");
-    s.push_str("    rm -f /etc/init.d/nuci_rollback /etc/rc.d/S15nuci_rollback\n");
-    s.push_str("fi\n");
-    s.push_str("BOOT_EOF\n");
-    s.push_str("ln -sf /etc/init.d/nuci_rollback /etc/rc.d/S15nuci_rollback\n");
-    s
+    let body = "#!/bin/sh\n\
+if [ \"$1\" = \"boot\" ] || [ \"$1\" = \"start\" ] || [ \"$1\" = \"\" ]; then\n\
+    if [ -d /etc/.uci-rollback-backup ]; then\n\
+        cp -a /etc/.uci-rollback-backup/* /etc/config/\n\
+        rm -rf /etc/.uci-rollback-backup\n\
+    fi\n\
+    rm -f /etc/init.d/nuci_rollback /etc/rc.d/S15nuci_rollback\n\
+fi\n";
+    let delimiter = delimiter("BOOT_EOF", body);
+    format!(
+        "cp -a /etc/config /etc/.uci-rollback-backup\n\
+         mkdir -p /etc/init.d /etc/rc.d\n\
+         cat > /etc/init.d/nuci_rollback <<'{delimiter}'\n\
+         {body}{delimiter}\n\
+         ln -sf /etc/init.d/nuci_rollback /etc/rc.d/S15nuci_rollback\n"
+    )
 }
 
 /// Writes `/etc/dropbear/authorized_keys`, appending the deployer key to prevent lockout.
@@ -76,17 +82,18 @@ fn render_ssh_keys(keys: &[String], deployer_key: Option<&str>) -> String {
             .collect::<Vec<&str>>()
             .join(" ");
         if !joined.contains(&pub_part) {
-            eprintln!("⚠ Deployer key not in config, appending to prevent lockout...");
+            crate::utils::log::warn("deployer key not in config; appending to prevent lockout");
             joined = format!("{joined}\n{key}");
         }
     } else {
-        eprintln!(
-            "⚠ No active SSH keys in local ssh-agent. Ensure root.sshKeys contains your key."
+        crate::utils::log::warn(
+            "no active ssh keys in local ssh-agent; ensure root.sshKeys contains your key",
         );
     }
 
+    let delimiter = delimiter("SSHKEYS", &joined);
     format!(
-        "mkdir -p /etc/dropbear/ && umask 177 && cat > /etc/dropbear/authorized_keys <<'SSHKEYS'\n{joined}\nSSHKEYS\n\
+        "mkdir -p /etc/dropbear/ && umask 177 && cat > /etc/dropbear/authorized_keys <<'{delimiter}'\n{joined}\n{delimiter}\n\
          chmod 700 /etc/dropbear && chmod 600 /etc/dropbear/authorized_keys\n"
     )
 }
@@ -97,15 +104,17 @@ fn render_root_password(root_password: &str) -> String {
     }
     // `chpasswd` reads `user:password` from stdin inside a quoted heredoc, so any
     // password content is literal. The `passwd` fallback passes it as `printf`
-    // arguments through `shell_quote`, so a `'` cannot break out.
+    // arguments through `shell::quote`, so a `'` cannot break out.
+    let body = format!("root:{root_password}");
+    let delimiter = delimiter("CHPWD", &body);
     format!(
         "if command -v chpasswd >/dev/null 2>&1; then\n\
-         chpasswd <<'CHPWD'\nroot:{root_password}\nCHPWD\n\
+         chpasswd <<'{delimiter}'\n{body}\n{delimiter}\n\
          else\n\
          printf '%s\\n%s\\n' {} {} | passwd root >/dev/null 2>&1\n\
          fi\n",
-        shell_quote(root_password),
-        shell_quote(root_password),
+        quote(root_password),
+        quote(root_password),
     )
 }
 
@@ -151,6 +160,8 @@ fn push_guarded(script: &mut String, verbose: bool, body: &str) {
 pub struct RenderInput<'a> {
     pub root: &'a Root,
     pub secrets: &'a SecretMap,
+    /// Resolved file writes, in deploy order.
+    pub files: &'a [FileOp],
     pub uci_commands: String,
     /// Rendered before `files` and UCI so package defaults cannot overwrite them,
     /// and before the watchdog is armed so a slow install cannot trip it.
@@ -168,6 +179,7 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     let RenderInput {
         root,
         secrets,
+        files,
         uci_commands,
         package_commands,
         deployer_key,
@@ -181,19 +193,24 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     // `set -e` first, so any stage failure aborts with a non-zero exit that the
     // SSH layer reports as a deploy failure.
     script.push_str("set -e\n");
+    // `ERR` records the failing line before `EXIT` fires; `-E` carries it into
+    // functions. Both are ash extensions; without them the message omits the line.
+    script.push_str("set -E 2>/dev/null || :\n");
     if *verbose {
         script.push_str("set -x\n");
     }
     script.push_str("_nuci_stage=start\n");
-    // Report the stage that aborted, so a failure without `--verbose` still says
-    // where it happened. Subshells do not inherit this trap.
+    script.push_str("_nuci_line=\n");
+    script.push_str("trap '_nuci_line=$LINENO' ERR 2>/dev/null || :\n");
+    // Report the stage that aborted and, when `ERR` is available, the line of
+    // `/tmp/deploy.sh` that did. Subshells do not inherit this trap.
     script.push_str(
-        "trap 'st=$?; if [ \"$st\" -ne 0 ]; then echo \"nuci: stage $_nuci_stage failed (exit $st)\" >&2; fi' EXIT\n",
+        "trap 'st=$?; if [ \"$st\" -ne 0 ]; then w=${_nuci_line:+ at line $_nuci_line}; echo \"nuci: error: stage $_nuci_stage failed (exit $st)$w\" >&2; fi' EXIT\n",
     );
     let stage = |script: &mut String, name: &str| {
         script.push_str(&format!("_nuci_stage={name}\n"));
         if *verbose {
-            script.push_str(&format!("echo '[nuci] stage: {name}'\n"));
+            script.push_str(&format!("echo 'nuci: stage: {name}'\n"));
         }
     };
 
@@ -218,7 +235,7 @@ pub fn build_remote_script(input: &RenderInput) -> String {
         push_guarded(&mut script, *verbose, package_commands);
     }
 
-    if let Some(files) = &root.files {
+    if !files.is_empty() {
         stage(&mut script, "files");
         push_guarded(
             &mut script,
@@ -382,6 +399,7 @@ mod tests {
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &[],
             uci_commands: String::new(),
             package_commands: String::new(),
             deployer_key: None,
@@ -394,11 +412,12 @@ mod tests {
     }
 
     #[test]
-    fn failing_stage_is_reported_on_exit() {
-        let (root, secrets) = root_with_secret();
+    fn failing_stage_is_reported_with_its_line() {
+        let (root, secrets, files) = root_with_secret();
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: String::new(),
             package_commands: String::new(),
             deployer_key: None,
@@ -407,8 +426,13 @@ mod tests {
             watchdog_timeout: 60,
             verbose: false,
         });
-        let head: Vec<&str> = script.lines().take(3).collect();
-        let probe = format!("{}\n_nuci_stage=packages\nfalse\n", head.join("\n"));
+        // Everything before the first stage is the preamble; the probe appends
+        // the failing command two lines below it.
+        let preamble: Vec<&str> = script
+            .lines()
+            .take_while(|line| !line.starts_with("_nuci_stage=ssh-keys"))
+            .collect();
+        let probe = format!("{}\n_nuci_stage=packages\nfalse\n", preamble.join("\n"));
         let out = Command::new("sh")
             .arg("-c")
             .arg(&probe)
@@ -416,7 +440,12 @@ mod tests {
             .expect("run sh");
         assert!(!out.status.success(), "probe must fail");
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("stage packages failed"), "{err}");
+        assert!(err.contains("nuci: error: stage packages failed"), "{err}");
+        let line = preamble.len() + 2;
+        assert!(
+            err.contains(&format!("at line {line}")),
+            "expected the failing line {line} in: {err}"
+        );
     }
 
     #[test]
@@ -429,10 +458,20 @@ mod tests {
         }"#;
         let root: crate::config::models::Root = serde_json::from_str(json).expect("valid root");
         let secrets = SecretMap::default();
+        let files = vec![crate::config::models::FileOp {
+            path: "/etc/nuci-managed.txt".into(),
+            body: crate::config::models::FileContent::Text("ok".into()),
+            mode: None,
+            executable: false,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
 
         let quiet = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: "set system.cfg01=system\n".to_string(),
             package_commands: String::new(),
             deployer_key: None,
@@ -447,13 +486,14 @@ mod tests {
         );
         assert!(!quiet.contains("set -x"), "quiet must not enable tracing");
         assert!(
-            !quiet.contains("[nuci] stage:"),
+            !quiet.contains("nuci: stage:"),
             "quiet must not emit stage banners"
         );
 
         let verbose = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: "set system.cfg01=system\n".to_string(),
             package_commands: String::new(),
             deployer_key: None,
@@ -464,33 +504,34 @@ mod tests {
         });
         assert!(verbose.contains("set -x"), "verbose must enable tracing");
         assert!(
-            verbose.contains("[nuci] stage: ssh-keys"),
+            verbose.contains("nuci: stage: ssh-keys"),
             "verbose must banner ssh-keys stage"
         );
         assert!(
-            verbose.contains("[nuci] stage: files"),
+            verbose.contains("nuci: stage: files"),
             "verbose must banner files stage"
         );
         assert!(
-            verbose.contains("[nuci] stage: uci"),
+            verbose.contains("nuci: stage: uci"),
             "verbose must banner uci stage"
         );
         assert!(
-            verbose.contains("[nuci] stage: reload"),
+            verbose.contains("nuci: stage: reload"),
             "verbose must banner reload stage"
         );
         let pos = |s: &str| verbose.find(s).unwrap();
-        assert!(pos("[nuci] stage: ssh-keys") < pos("[nuci] stage: files"));
-        assert!(pos("[nuci] stage: files") < pos("[nuci] stage: uci"));
-        assert!(pos("[nuci] stage: uci") < pos("[nuci] stage: reload"));
+        assert!(pos("nuci: stage: ssh-keys") < pos("nuci: stage: files"));
+        assert!(pos("nuci: stage: files") < pos("nuci: stage: uci"));
+        assert!(pos("nuci: stage: uci") < pos("nuci: stage: reload"));
     }
 
     #[test]
     fn packages_run_before_files_and_uci() {
-        let (root, secrets) = root_with_secret();
+        let (root, secrets, files) = root_with_secret();
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: "uci set system.cfg01=system\n".to_string(),
             package_commands: "opkg install foo\n".to_string(),
             deployer_key: None,
@@ -500,18 +541,21 @@ mod tests {
             verbose: true,
         });
         let pos = |s: &str| script.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
-        assert!(pos("[nuci] stage: ssh-keys") < pos("[nuci] stage: packages"));
-        assert!(pos("opkg install foo") < pos("[nuci] stage: files"));
-        assert!(pos("opkg install foo") < pos("[nuci] stage: uci"));
+        assert!(pos("nuci: stage: ssh-keys") < pos("nuci: stage: packages"));
+        assert!(pos("opkg install foo") < pos("nuci: stage: files"));
+        assert!(pos("opkg install foo") < pos("nuci: stage: uci"));
         assert!(pos("opkg install foo") < pos("touch /tmp/.nuci-deploy-ok"));
     }
 
-    fn root_with_secret() -> (crate::config::models::Root, SecretMap) {
+    fn root_with_secret() -> (
+        crate::config::models::Root,
+        SecretMap,
+        Vec<crate::config::models::FileOp>,
+    ) {
         let json = r#"{
             "packageManager": "opkg",
             "settings": {},
-            "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample test"],
-            "files": [{ "path": "/usr/bin/blob", "content": { "base64": "aGVsbG8=" } }]
+            "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample test"]
         }"#;
         let root: crate::config::models::Root = serde_json::from_str(json).expect("valid root");
         let secrets = SecretMap::new(
@@ -519,15 +563,25 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        (root, secrets)
+        let files = vec![crate::config::models::FileOp {
+            path: "/usr/bin/blob".into(),
+            body: crate::config::models::FileContent::Base64("aGVsbG8=".into()),
+            mode: None,
+            executable: false,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
+        (root, secrets, files)
     }
 
     #[test]
     fn verbose_guards_secret_stages() {
-        let (root, secrets) = root_with_secret();
+        let (root, secrets, files) = root_with_secret();
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: "uci set wireless.w.key='hunter2'\nuci commit wireless\n".to_string(),
             package_commands: "opkg install 'https://user:pw@feed/x.ipk'\n".to_string(),
             deployer_key: None,
@@ -541,7 +595,7 @@ mod tests {
         let stages = ["ssh-keys", "root-password", "packages", "files", "uci"];
         let banners: Vec<usize> = stages
             .iter()
-            .map(|s| pos(&format!("[nuci] stage: {s}")))
+            .map(|s| pos(&format!("nuci: stage: {s}")))
             .collect();
         for (i, stage) in stages.iter().enumerate() {
             let start = banners[i];
@@ -567,7 +621,7 @@ mod tests {
                 .find("set -x\n")
                 .expect("password guard close")
                 + pwd_end
-                < pos("[nuci] stage: files"),
+                < pos("nuci: stage: files"),
             "trace must resume before the next stage"
         );
 
@@ -583,10 +637,11 @@ mod tests {
 
     #[test]
     fn quiet_emits_no_trace_control() {
-        let (root, secrets) = root_with_secret();
+        let (root, secrets, files) = root_with_secret();
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &files,
             uci_commands: "uci set wireless.w.key='hunter2'\n".to_string(),
             package_commands: "opkg install 'x'\n".to_string(),
             deployer_key: None,
@@ -612,6 +667,7 @@ mod tests {
         let script = build_remote_script(&RenderInput {
             root: &root,
             secrets: &secrets,
+            files: &[],
             uci_commands: "uci set a.b=1\n".to_string(),
             package_commands: String::new(),
             deployer_key: None,

@@ -15,7 +15,7 @@ fn test_command_generation_opkg() {
     with_sops_env(|| {
         let compiled =
             compile_config(&opkg_json_path(), None, SecretPolicy::Decrypt, None).unwrap();
-        let out = &compiled.uci_batch;
+        let out = compiled.plan.render();
         assert!(
             out.contains("add system system"),
             "missing add system system"
@@ -47,7 +47,7 @@ fn test_command_generation_opkg() {
 fn test_command_generation_apk() {
     with_sops_env(|| {
         let compiled = compile_config(&apk_json_path(), None, SecretPolicy::Decrypt, None).unwrap();
-        let out = &compiled.uci_batch;
+        let out = compiled.plan.render();
         assert!(
             out.contains("add system system"),
             "missing add system system"
@@ -143,11 +143,11 @@ fn render_uci_plan_matches_compiled_batch() {
 
     assert_eq!(
         render_uci_plan(&compiled.resolved_root),
-        compiled.uci_batch,
+        compiled.plan.render(),
         "the stored plan must be exactly the render of the resolved root"
     );
     assert!(
-        compiled.uci_batch.contains("hunter2-plaintext"),
+        compiled.plan.render().contains("hunter2-plaintext"),
         "the plaintext plan carries the secret"
     );
     assert!(

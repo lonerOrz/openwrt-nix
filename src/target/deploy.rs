@@ -226,7 +226,7 @@ pub fn run(
         match resolve_backend(&hint.declared, discovered) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("Warning: {e}");
+                crate::utils::log::warn(&e);
                 discovered
             }
         }
@@ -306,7 +306,7 @@ pub fn run(
     // because no remote state is tracked for it.
     let has_non_setting_changes = {
         let root = &compiled.resolved_root;
-        root.files.as_ref().is_some_and(|f| !f.is_empty())
+        !compiled.files.is_empty()
             || root.raw_uci.as_ref().is_some_and(|r| !r.is_empty())
             || root.packages.as_ref().is_some_and(|p| !p.is_empty())
             || !root.ssh_keys.is_empty()
@@ -314,11 +314,13 @@ pub fn run(
     };
 
     if !config.force && in_sync && !pending_remove && !has_non_setting_changes {
-        eprintln!("Configuration on {target} is already up-to-date. Skipping deployment.");
+        crate::utils::log::info(format!(
+            "configuration on {target} is already up-to-date; skipping"
+        ));
         return Ok(());
     }
 
-    let uci_commands = compiled.uci_batch.clone();
+    let uci_commands = compiled.plan.render();
 
     crate::target::file_transfer::transfer_packages(
         json_path,
@@ -333,6 +335,7 @@ pub fn run(
         &crate::target::remote_script::RenderInput {
             root: &compiled.resolved_root,
             secrets: &compiled.secrets,
+            files: &compiled.files,
             uci_commands,
             package_commands: compiled.package_commands.clone(),
             deployer_key,
@@ -355,7 +358,10 @@ pub fn run(
         print!("{deploy_out}");
     }
 
-    eprintln!("Waiting for target to come back (60s rollback window)...");
+    crate::utils::log::info(format!(
+        "waiting for target to come back ({}s rollback window)",
+        config.watchdog_timeout
+    ));
     let cleanup = "test -f /tmp/.uci-watchdog-pid && kill $(cat /tmp/.uci-watchdog-pid); \
                    rm -rf /etc/.uci-rollback-backup /etc/init.d/nuci_rollback \
                           /etc/rc.d/S15nuci_rollback /tmp/.uci-watchdog-pid \
@@ -370,7 +376,7 @@ pub fn run(
             .exec(target, &format!("true && {cleanup}"), None, config)
             .is_ok()
         {
-            eprintln!("Connectivity verified.");
+            crate::utils::log::info("connectivity verified");
             // Cleanup already ran above; disarm so Drop issues no extra `rm`.
             staging_cleanup.disarm();
             connected = true;

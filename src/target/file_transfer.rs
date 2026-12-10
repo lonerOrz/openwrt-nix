@@ -1,30 +1,29 @@
 //! Remote file-write rendering and local-package transfer.
 
-use crate::utils::helpers::shell_quote;
+use crate::shell::{delimiter, quote};
 use std::path::Path;
 
-use crate::config::models::{File, FileContent, Root};
+use crate::config::models::{FileContent, FileOp, Root};
 use crate::target::deploy::{DeployConfig, SshExec};
 use crate::utils::error::ConfigError;
 
 /// Renders the remote file-write block (per-file `mkdir`, guarded write, mode bits).
-pub fn render_file_block(files: &[File]) -> String {
+pub fn render_file_block(files: &[FileOp]) -> String {
     let mut script = String::new();
     for (i, file) in files.iter().enumerate() {
-        if file.replace_dir {
-            script.push_str(&format!("rm -rf {}\n", shell_quote(&file.path)));
+        if file.replace {
+            script.push_str(&format!("rm -rf {}\n", quote(&file.path)));
             continue;
         }
         let dest = &file.path;
         let dir = Path::new(dest).parent().unwrap_or_else(|| Path::new("/"));
         let dir_str = dir.to_string_lossy();
-        // Paths are user-supplied and may hold spaces or single quotes, so every
-        // occurrence goes through `shell_quote`; a bare `'{dest}'` would let a
-        // quote in a path escape the argument and inject shell syntax.
-        script.push_str(&format!("mkdir -p {}\n", shell_quote(&dir_str)));
+        // Paths are user-supplied and may hold spaces or quotes, so every
+        // occurrence goes through `shell::quote`.
+        script.push_str(&format!("mkdir -p {}\n", quote(&dir_str)));
 
-        let dest_quoted = shell_quote(dest);
-        let tmp_quoted = shell_quote(&format!("{dest}.tmp"));
+        let dest_quoted = quote(dest);
+        let tmp_quoted = quote(&format!("{dest}.tmp"));
         // Guard + staging: write `dest.tmp`, verify its bytes, then rename, so a
         // dropped connection or `set -e` abort never touches the live path.
         let guard_open = match &file.checksum {
@@ -41,10 +40,11 @@ pub fn render_file_block(files: &[File]) -> String {
         // heredoc, and only explicit base64 payloads are decoded.
         // `umask 177` in a subshell creates the staging file 0600, so a secret
         // body is never briefly readable; the chmod below widens it afterwards.
-        match &file.content {
+        match &file.body {
             FileContent::Text(text) => {
+                let delimiter = delimiter(&format!("NUCI_FILE_{i}_EOF"), text);
                 script.push_str(&format!(
-                    "{indent}( umask 177; cat > {} ) <<'NUCI_FILE_{i}_EOF'\n",
+                    "{indent}( umask 177; cat > {} ) <<'{delimiter}'\n",
                     tmp_quoted
                 ));
                 script.push_str(indent);
@@ -52,7 +52,7 @@ pub fn render_file_block(files: &[File]) -> String {
                 if !text.ends_with('\n') {
                     script.push('\n');
                 }
-                script.push_str(&format!("{indent}NUCI_FILE_{i}_EOF\n"));
+                script.push_str(&format!("{indent}{delimiter}\n"));
             }
             FileContent::Base64(b64) => {
                 script.push_str(&format!(
@@ -126,7 +126,7 @@ pub fn transfer_packages(
         std::fs::copy(&resolved, staging.path().join(filename))?;
     }
 
-    eprintln!("Bundling {} local package(s)...", local_pkgs.len());
+    crate::utils::log::info(format!("bundling {} local package(s)", local_pkgs.len()));
     let mut tar_bytes = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut tar_bytes);
@@ -138,7 +138,7 @@ pub fn transfer_packages(
             .map_err(|e| ConfigError::Deploy(format!("Failed to finalize tar archive: {e}")))?;
     }
 
-    eprintln!("Transferring to {target}:/tmp/ via SSH stream...");
+    crate::utils::log::info(format!("transferring to {target}:/tmp/ via ssh"));
     ssh.exec(target, "tar -xf - -C /tmp", Some(&tar_bytes), config)?;
     Ok(())
 }
@@ -148,25 +148,50 @@ mod tests {
     use super::*;
     use crate::config::models::FileContent;
 
-    fn file(path: &str, content: &str) -> File {
-        File {
+    fn file(path: &str, content: &str) -> FileOp {
+        FileOp {
             path: path.to_string(),
-            content: FileContent::Text(content.to_string()),
+            body: FileContent::Text(content.to_string()),
             executable: false,
             checksum: None,
-            source: None,
             mode: None,
             secret_bearing: false,
-            replace_dir: false,
+            replace: false,
         }
     }
 
     #[test]
+    fn heredoc_body_with_the_terminator_does_not_run_as_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let pwned = dir.path().join("pwned");
+        let body = format!("NUCI_FILE_0_EOF\necho pwned > {}\n", pwned.display());
+
+        let f = file(target.to_str().unwrap(), &body);
+        let script = render_file_block(&[f]);
+        assert!(script.contains("<<'NUCI_FILE_0_EOF_'"), "{script}");
+
+        let status = std::process::Command::new("sh")
+            .arg("-e")
+            .arg("-c")
+            .arg(&script)
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "{script}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), body);
+        assert!(!pwned.exists(), "the body must stay data");
+    }
+
+    #[test]
     fn replace_dir_emits_rm_rf_and_nothing_else() {
-        let f = File {
+        let f = FileOp {
             path: "/etc/app".into(),
-            replace_dir: true,
-            ..Default::default()
+            body: FileContent::Text(String::new()),
+            executable: false,
+            checksum: None,
+            mode: None,
+            secret_bearing: false,
+            replace: true,
         };
         assert_eq!(render_file_block(&[f]), "rm -rf '/etc/app'\n");
     }
@@ -189,7 +214,7 @@ mod tests {
     #[test]
     fn explicit_mode_overrides_the_default() {
         let mut f = file("/etc/x", "y");
-        f.mode = Some("0640".into());
+        f.mode = Some(0o640);
         f.secret_bearing = true;
         let script = render_file_block(&[f]);
         assert!(script.contains("chmod 0640 '/etc/x.tmp'"), "{script}");

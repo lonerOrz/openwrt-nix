@@ -28,7 +28,7 @@ pub struct Root {
     #[serde(default, rename = "rootPasswordSecret")]
     pub root_password_secret: Option<String>,
     #[serde(default, rename = "files")]
-    pub files: Option<Vec<File>>,
+    pub files: Option<Vec<FileSpec>>,
 }
 
 /// Names only: option values hold interpolated secret plaintext.
@@ -275,7 +275,7 @@ impl std::fmt::Debug for Section {
 /// Redacting Debug: `content` is the full file body and may be a secret.
 #[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
-pub struct File {
+pub struct FileSpec {
     pub path: String,
     /// Local path read into `content` before validation; binary is base64-encoded.
     #[serde(default)]
@@ -286,45 +286,61 @@ pub struct File {
     pub executable: bool,
     #[serde(default)]
     pub checksum: Option<String>,
-    /// Octal, e.g. `"0600"`; `mode_bits` supplies the default.
+    /// Octal, e.g. `"0600"`; [`FileOp::mode_bits`] supplies the default.
     #[serde(default)]
     pub mode: Option<String>,
-    /// Set by interpolation; never read from the JSON.
-    #[serde(skip)]
-    pub secret_bearing: bool,
-    /// Set when `source` was a directory: wipe `path` before writing its children.
-    #[serde(skip)]
-    pub replace_dir: bool,
 }
 
-impl File {
-    /// Explicit mode, else `0600` for a body interpolation filled, else `0755`
-    /// when executable, else `0644`.
-    pub fn mode_bits(&self) -> u32 {
-        self.mode
-            .as_deref()
-            .and_then(|mode| u32::from_str_radix(mode, 8).ok())
-            .unwrap_or(if self.secret_bearing {
-                0o600
-            } else if self.executable {
-                0o755
-            } else {
-                0o644
-            })
-    }
-}
-
-impl std::fmt::Debug for File {
+impl std::fmt::Debug for FileSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("File")
+        f.debug_struct("FileSpec")
             .field("path", &self.path)
             .field("source", &self.source)
             .field("content", &self.content)
             .field("executable", &self.executable)
             .field("checksum", &self.checksum)
             .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// A `files` entry with its body resolved; renderable as-is.
+#[derive(Clone)]
+pub struct FileOp {
+    pub path: String,
+    pub body: FileContent,
+    /// Explicit bits; the default depends on `secret_bearing`.
+    pub mode: Option<u32>,
+    pub executable: bool,
+    pub checksum: Option<String>,
+    /// Wipe `path` before writing the children of an expanded directory.
+    pub replace: bool,
+    /// Interpolation replaced part of the body, so the default mode is 0600.
+    pub secret_bearing: bool,
+}
+
+impl FileOp {
+    pub fn mode_bits(&self) -> u32 {
+        self.mode.unwrap_or(if self.secret_bearing {
+            0o600
+        } else if self.executable {
+            0o755
+        } else {
+            0o644
+        })
+    }
+}
+
+impl std::fmt::Debug for FileOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileOp")
+            .field("path", &self.path)
+            .field("body", &self.body)
+            .field("mode", &self.mode)
+            .field("executable", &self.executable)
+            .field("checksum", &self.checksum)
+            .field("replace", &self.replace)
             .field("secret_bearing", &self.secret_bearing)
-            .field("replace_dir", &self.replace_dir)
             .finish()
     }
 }
@@ -453,15 +469,13 @@ mod tests {
             remove: None,
             restart_services: None,
             root_password_secret: None,
-            files: Some(vec![File {
+            files: Some(vec![FileSpec {
                 path: "/etc/secret.conf".into(),
+                source: None,
                 content: FileContent::Text("LEAKED_FILE_BODY".into()),
                 executable: false,
                 checksum: None,
-                source: None,
                 mode: None,
-                secret_bearing: false,
-                replace_dir: false,
             }]),
         };
 
@@ -511,15 +525,13 @@ mod tests {
             "section option value leaked: {section_dbg}"
         );
 
-        let file = File {
+        let file = FileSpec {
             path: "/etc/secret.conf".into(),
+            source: None,
             content: FileContent::Text("LEAKED_BODY".into()),
             executable: true,
             checksum: Some("abc123".into()),
-            source: None,
             mode: None,
-            secret_bearing: false,
-            replace_dir: false,
         };
         let file_dbg = format!("{file:?}");
         assert!(
@@ -570,7 +582,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_file_key() {
-        let err = serde_json::from_str::<File>(r#"{"path":"/x","exectuable":true}"#).unwrap_err();
+        let err =
+            serde_json::from_str::<FileSpec>(r#"{"path":"/x","exectuable":true}"#).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("unknown field"), "got: {msg}");
         assert!(msg.contains("exectuable"), "got: {msg}");
@@ -599,33 +612,50 @@ mod tests {
 
     #[test]
     fn file_content_rejects_unknown_key() {
-        let err =
-            serde_json::from_str::<File>(r#"{"path":"/x","content":{"b64":"AAAA"}}"#).unwrap_err();
+        let err = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":{"b64":"AAAA"}}"#)
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("base64"), "got: {msg}");
     }
 
     #[test]
     fn file_content_base64_object() {
-        let file =
-            serde_json::from_str::<File>(r#"{"path":"/x","content":{"base64":"AAAA"}}"#).unwrap();
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":{"base64":"AAAA"}}"#)
+            .unwrap();
         assert_eq!(file.content, FileContent::Base64("AAAA".into()));
     }
 
     #[test]
-    fn file_mode_deserializes_and_defaults() {
-        let file = serde_json::from_str::<File>(r#"{"path":"/x","mode":"0600"}"#).unwrap();
+    fn file_mode_deserializes() {
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","mode":"0600"}"#).unwrap();
         assert_eq!(file.mode.as_deref(), Some("0600"));
-        assert_eq!(file.mode_bits(), 0o600);
-        assert!(!file.secret_bearing, "the JSON never sets this");
 
-        let plain = serde_json::from_str::<File>(r#"{"path":"/x"}"#).unwrap();
-        assert_eq!(plain.mode_bits(), 0o644);
+        let plain = serde_json::from_str::<FileSpec>(r#"{"path":"/x"}"#).unwrap();
+        assert_eq!(plain.mode, None);
+    }
+
+    #[test]
+    fn file_op_mode_bits_defaults() {
+        fn op(mode: Option<u32>, executable: bool, secret_bearing: bool) -> FileOp {
+            FileOp {
+                path: "/x".into(),
+                body: FileContent::Text(String::new()),
+                mode,
+                executable,
+                checksum: None,
+                replace: false,
+                secret_bearing,
+            }
+        }
+        assert_eq!(op(Some(0o640), false, false).mode_bits(), 0o640);
+        assert_eq!(op(None, false, true).mode_bits(), 0o600);
+        assert_eq!(op(None, true, false).mode_bits(), 0o755);
+        assert_eq!(op(None, false, false).mode_bits(), 0o644);
     }
 
     #[test]
     fn file_content_plain_string() {
-        let file = serde_json::from_str::<File>(r#"{"path":"/x","content":"hi"}"#).unwrap();
+        let file = serde_json::from_str::<FileSpec>(r#"{"path":"/x","content":"hi"}"#).unwrap();
         assert_eq!(file.content, FileContent::Text("hi".into()));
     }
 

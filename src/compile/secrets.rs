@@ -277,24 +277,30 @@ pub(crate) fn resolve_secrets(
         }
     }
 
-    if let Some(files) = &mut root.files {
-        for file in files.iter_mut() {
-            if let FileContent::Text(text) = &mut file.content {
-                let interpolated = interpolate_secrets(text, secrets, strict)?;
-                if interpolated.as_ref() != text.as_str() {
-                    file.secret_bearing = true;
-                }
-                file.content = FileContent::Text(interpolated.into_owned());
-            }
-        }
-    }
-
     for key in root.ssh_keys.iter_mut() {
         let interpolated = interpolate_secrets(key, secrets, strict)?;
         *key = interpolated.into_owned();
     }
 
     Ok(root)
+}
+
+/// Interpolates `@name@` in text bodies; a filled body defaults to 0600.
+pub(crate) fn resolve_file_secrets(
+    files: &mut [crate::config::models::FileOp],
+    secrets: &HashMap<String, String>,
+    strict: bool,
+) -> Result<(), ConfigError> {
+    for file in files {
+        if let FileContent::Text(text) = &mut file.body {
+            let interpolated = interpolate_secrets(text, secrets, strict)?;
+            if interpolated.as_ref() != text.as_str() {
+                file.secret_bearing = true;
+            }
+            file.body = FileContent::Text(interpolated.into_owned());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>, ConfigError> {
@@ -754,56 +760,46 @@ mod tests {
     }
 
     #[test]
-    fn resolve_secrets_file_text_content() {
-        let root = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/app/conf".into(),
-                content: FileContent::Text("token=@api_token@".into()),
-                executable: false,
-                checksum: None,
-                source: None,
-                mode: None,
-                secret_bearing: false,
-                replace_dir: false,
-            }]),
-            ..root(IndexMap::new())
-        };
+    fn resolve_file_secrets_interpolates_text_and_marks_it() {
+        let mut files = vec![crate::config::models::FileOp {
+            path: "/etc/app/conf".into(),
+            body: FileContent::Text("token=@api_token@".into()),
+            mode: None,
+            executable: false,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
         let secs = secrets(&[("api_token", "s3cr3t")]);
-        let resolved = resolve_secrets(root, &secs, true).unwrap();
-        let files = resolved.files.unwrap();
+        resolve_file_secrets(&mut files, &secs, true).unwrap();
         assert!(
             files[0].secret_bearing,
             "an interpolated body must default to 0600"
         );
-        match &files[0].content {
-            FileContent::Text(s) => assert_eq!(s, "token=s3cr3t"),
+        match &files[0].body {
+            FileContent::Text(text) => assert_eq!(text, "token=s3cr3t"),
             other => panic!("expected Text, got {other:?}"),
         }
     }
 
     #[test]
-    fn resolve_secrets_file_base64_not_interpolated() {
-        let root = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/usr/bin/blob".into(),
-                content: FileContent::Base64("QG5vdF9hX3NlY3JldEA=".into()),
-                executable: true,
-                checksum: None,
-                source: None,
-                mode: None,
-                secret_bearing: false,
-                replace_dir: false,
-            }]),
-            ..root(IndexMap::new())
-        };
+    fn resolve_file_secrets_leaves_base64_alone() {
+        let mut files = vec![crate::config::models::FileOp {
+            path: "/usr/bin/blob".into(),
+            body: FileContent::Base64("QG5vdF9hX3NlY3JldEA=".into()),
+            mode: None,
+            executable: true,
+            checksum: None,
+            replace: false,
+            secret_bearing: false,
+        }];
         let secs = secrets(&[("not_a_secret", "leaked")]);
-        let resolved = resolve_secrets(root, &secs, true).unwrap();
-        let files = resolved.files.unwrap();
+        resolve_file_secrets(&mut files, &secs, true).unwrap();
         assert!(
             !files[0].secret_bearing,
             "base64 bodies are never interpolated"
         );
-        match &files[0].content {
+        match &files[0].body {
             FileContent::Base64(b64) => assert_eq!(b64, "QG5vdF9hX3NlY3JldEA="),
             other => panic!("expected Base64, got {other:?}"),
         }

@@ -57,7 +57,7 @@ impl PackageAction {
     }
 
     pub fn quoted_name(&self) -> String {
-        crate::utils::helpers::shell_quote(self.name())
+        crate::shell::quote(self.name())
     }
 
     pub fn is_remove(&self) -> bool {

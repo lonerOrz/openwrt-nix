@@ -1,26 +1,3 @@
-pub(crate) fn push_escaped_single_quotes(out: &mut String, s: &str) {
-    if !s.contains('\'') {
-        out.push_str(s);
-        return;
-    }
-    for c in s.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
-        }
-    }
-}
-
-pub(crate) fn shell_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    push_escaped_single_quotes(&mut out, s);
-    out.push('\'');
-    out
-}
-
-/// Standard base64 with `=` padding, for inlining a binary `source` file.
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -72,17 +49,6 @@ pub(crate) fn extract_package_name(file_name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn push_escaped_single_quotes_no_alloc() {
-        let mut out = String::new();
-        push_escaped_single_quotes(&mut out, "hello");
-        assert_eq!(out, "hello");
-
-        out.clear();
-        push_escaped_single_quotes(&mut out, "it's");
-        assert_eq!(out, "it'\\''s");
-    }
 
     #[test]
     fn base64_encode_pads_like_the_standard() {

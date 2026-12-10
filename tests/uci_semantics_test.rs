@@ -40,7 +40,7 @@ async fn test_uci_value_roundtrip_on_real_target() {
     let compiled = compile_config(&path, None, SecretPolicy::RejectPlaceholders, None)
         .expect("config must compile");
 
-    target.sh(&format!("set -e\n{}", compiled.uci_batch));
+    target.sh(&format!("set -e\n{}", compiled.plan.render()));
 
     let cases: &[(&str, &str)] = &[
         ("nuci_rt.vals.plain", "plain"),
@@ -93,7 +93,7 @@ async fn test_compile_roundtrip_heterogeneous_anonymous_sections() {
 
     // `set -e` mirrors the deploy script: a malformed command aborts.
     target.guarded(|| {
-        target.sh_inner(&format!("set -e\n{}", compiled.uci_batch));
+        target.sh_inner(&format!("set -e\n{}", compiled.plan.render()));
     });
 
     assert_eq!(
@@ -130,7 +130,7 @@ async fn test_compile_roundtrip_mixed_named_and_anonymous_sections() {
     });
 
     target.guarded(|| {
-        target.sh_inner(&format!("set -e\n{}", compiled.uci_batch));
+        target.sh_inner(&format!("set -e\n{}", compiled.plan.render()));
     });
 
     assert_eq!(
@@ -202,7 +202,7 @@ async fn test_compile_roundtrip_basic_scalar_config() {
     });
 
     target.guarded(|| {
-        target.sh_inner(&format!("set -e\n{}", compiled.uci_batch));
+        target.sh_inner(&format!("set -e\n{}", compiled.plan.render()));
     });
 
     assert_eq!(

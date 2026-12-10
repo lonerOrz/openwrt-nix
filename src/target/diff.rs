@@ -301,7 +301,7 @@ pub(crate) fn run_with(
         match resolve_backend(declared_pm, discovered) {
             Ok(b) => b,
             Err(e) => {
-                let _ = writeln!(err, "Warning: {e}");
+                let _ = writeln!(err, "nuci: warn: {e}");
                 discovered
             }
         }

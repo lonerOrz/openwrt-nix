@@ -202,7 +202,7 @@ async fn test_unified_lifecycle() {
     fs::write(&boot_path, boot_json).unwrap();
     let compiled =
         compile_config(&boot_path, None, SecretPolicy::RejectPlaceholders, None).unwrap();
-    target.sh(&format!("set -e\n{}", compiled.uci_batch));
+    target.sh(&format!("set -e\n{}", compiled.plan.render()));
     assert_eq!(
         target.uci_get("wireless.default_radio0.key").as_deref(),
         Some("CHANGE_ME_ON_DEPLOY")

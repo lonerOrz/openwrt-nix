@@ -5,8 +5,8 @@
 use crate::config::models::Section;
 use crate::config::uci_key::{anonymous_option_key, named_option_key};
 use crate::config::uci_layout::SectionIndex;
+use crate::shell::{guard, push_escaped_single_quotes};
 use crate::utils::error::ConfigError;
-use crate::utils::helpers::push_escaped_single_quotes;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::fmt::Write as FmtWrite;
@@ -271,7 +271,11 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
                 let key = section.key();
                 let _ = writeln!(
                     uci_cmds,
-                    "if uci -q get {key}; then uci -q delete {key}; fi"
+                    "{}",
+                    guard(
+                        &format!("uci -q get {key}"),
+                        &format!("uci -q delete {key}")
+                    )
                 );
             }
             UciCommand::Add {

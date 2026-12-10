@@ -1,4 +1,4 @@
-use crate::config::models::{FileContent, Root, Section};
+use crate::config::models::{FileContent, FileSpec, Root, Section};
 use crate::config::package::{PackageAction, RemotePath};
 use crate::utils::error::ConfigError;
 use serde_json::Value;
@@ -83,9 +83,9 @@ fn validate_section_options(
         }
         if let Value::String(s) = opt_val {
             if s.is_empty() {
-                eprintln!(
-                    "Warning: {config_name}.{section_path}.{opt_name} is empty string — UCI treats '' as unset. Consider omitting it."
-                );
+                crate::utils::log::warn(format!(
+                    "{config_name}.{section_path}.{opt_name} is an empty string; uci treats '' as unset"
+                ));
             }
             validate_uci_value_chars(s, &format!("{config_name}.{section_path}.{opt_name}"))?;
         }
@@ -217,26 +217,6 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 
     validate_raw_uci(root.raw_uci.as_deref())?;
 
-    if let Some(files) = &root.files {
-        for (i, file) in files.iter().enumerate() {
-            let path = &file.path;
-            if !path.starts_with('/') {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!("files[{i}].path must be absolute, got: {path}"),
-                ));
-            }
-            if std::path::Path::new(path)
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!("files[{i}].path must not contain '..': {path}"),
-                ));
-            }
-            // Empty content allowed: writes a zero-byte file.
-        }
-    }
-
     if let Some(packages) = &root.packages {
         for spec in packages {
             PackageAction::parse(spec)?;
@@ -269,36 +249,6 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
         }
     }
 
-    if let Some(files) = &root.files {
-        for (i, file) in files.iter().enumerate() {
-            if let Some(sum) = &file.checksum
-                && !is_valid_sha256(sum)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
-                    ),
-                ));
-            }
-            if let Some(mode) = &file.mode
-                && !is_valid_file_mode(mode)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!("files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"),
-                ));
-            }
-            if let FileContent::Base64(payload) = &file.content
-                && !is_valid_base64(payload)
-            {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
-                    ),
-                ));
-            }
-        }
-    }
-
     if let Some(services) = &root.restart_services {
         for (i, name) in services.iter().enumerate() {
             if !is_valid_config_name(name) {
@@ -326,6 +276,55 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 }
 
 /// Only named sections qualify: an anonymous one has no stable identity to delete by.
+/// Runs before `source` is read: a directory `source` replaces its target, so
+/// the path checks apply to it too.
+pub(crate) fn validate_files(
+    files: &[FileSpec],
+) -> Result<(), super::super::utils::error::ConfigError> {
+    for (i, file) in files.iter().enumerate() {
+        let path = &file.path;
+        if !path.starts_with('/') {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!("files[{i}].path must be absolute, got: {path}"),
+            ));
+        }
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!("files[{i}].path must not contain '..': {path}"),
+            ));
+        }
+        if let Some(sum) = &file.checksum
+            && !is_valid_sha256(sum)
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!(
+                    "files[{i}].checksum must be a 64-character hex SHA-256 digest, got: {sum}"
+                ),
+            ));
+        }
+        if let Some(mode) = &file.mode
+            && !is_valid_file_mode(mode)
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!("files[{i}].mode must be octal in 0-7777, e.g. \"0600\", got: {mode}"),
+            ));
+        }
+        if let FileContent::Base64(payload) = &file.content
+            && !is_valid_base64(payload)
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!(
+                    "files[{i}].base64 is not valid base64; `base64 -d` on the target would fail"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_remove(root: &Root) -> Result<(), super::super::utils::error::ConfigError> {
     for (i, entry) in root.remove.iter().flatten().enumerate() {
         let Some((config, section)) = entry.split_once('.') else {
@@ -475,6 +474,14 @@ mod tests {
             .collect()
     }
 
+    fn assert_files_rejects(files: &[FileSpec], expected: &str) {
+        let err = validate_files(files).unwrap_err();
+        assert!(
+            format!("{err}").contains(expected),
+            "expected '{expected}' in '{err}'"
+        );
+    }
+
     fn assert_rejects(root: &Root, expected: &str) {
         let err = validate_root(root).unwrap_err();
         assert!(
@@ -486,44 +493,43 @@ mod tests {
     #[test]
     fn file_mode_must_be_octal_permission_bits() {
         for mode in ["0", "0600", "0644", "0755", "7777"] {
-            let mut root = empty_root();
-            root.files = Some(vec![crate::config::models::File {
+            let files = vec![FileSpec {
                 path: "/etc/x".into(),
                 mode: Some(mode.into()),
                 ..Default::default()
-            }]);
-            assert!(validate_root(&root).is_ok(), "{mode:?} must be accepted");
+            }];
+            assert!(validate_files(&files).is_ok(), "{mode:?} must be accepted");
         }
         for mode in ["", "800", "0999", "abc", "12345", "-644"] {
-            let mut root = empty_root();
-            root.files = Some(vec![crate::config::models::File {
+            let files = vec![FileSpec {
                 path: "/etc/x".into(),
                 mode: Some(mode.into()),
                 ..Default::default()
-            }]);
-            assert_rejects(&root, "mode must be octal");
+            }];
+            assert_files_rejects(&files, "mode must be octal");
         }
     }
 
     #[test]
     fn file_base64_is_validated_before_deploy() {
         for payload in ["", "aGVsbG8=", "AAAA", "AA==", "aGVs bG8="] {
-            let mut root = empty_root();
-            root.files = Some(vec![crate::config::models::File {
+            let files = vec![FileSpec {
                 path: "/etc/x".into(),
                 content: crate::config::models::FileContent::Base64(payload.into()),
                 ..Default::default()
-            }]);
-            assert!(validate_root(&root).is_ok(), "{payload:?} must be accepted");
+            }];
+            assert!(
+                validate_files(&files).is_ok(),
+                "{payload:?} must be accepted"
+            );
         }
         for payload in ["aGVsbG8", "!!!!", "A===", "A=A=", "AA===="] {
-            let mut root = empty_root();
-            root.files = Some(vec![crate::config::models::File {
+            let files = vec![FileSpec {
                 path: "/etc/x".into(),
                 content: crate::config::models::FileContent::Base64(payload.into()),
                 ..Default::default()
-            }]);
-            assert_rejects(&root, "not valid base64");
+            }];
+            assert_files_rejects(&files, "not valid base64");
         }
     }
 
@@ -832,18 +838,12 @@ mod tests {
         root
     }
 
-    fn with_checksum_file(mut root: Root, path: &str, checksum: Option<&str>) -> Root {
-        root.files = Some(vec![crate::config::models::File {
+    fn checksum_file(path: &str, checksum: Option<&str>) -> Vec<FileSpec> {
+        vec![FileSpec {
             path: path.into(),
-            content: crate::config::models::FileContent::Text(String::new()),
-            executable: false,
             checksum: checksum.map(|s| s.to_string()),
-            source: None,
-            mode: None,
-            secret_bearing: false,
-            replace_dir: false,
-        }]);
-        root
+            ..Default::default()
+        }]
     }
 
     #[test]
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn accepts_valid_checksum() {
         let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        assert!(validate_root(&with_checksum_file(empty_root(), "/etc/x", Some(sum))).is_ok());
+        assert!(validate_files(&checksum_file("/etc/x", Some(sum))).is_ok());
     }
 
     #[test]
@@ -893,8 +893,7 @@ mod tests {
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824Z",
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b98240",
         ] {
-            let root = with_checksum_file(empty_root(), "/etc/x", Some(bad));
-            let err = validate_root(&root).unwrap_err();
+            let err = validate_files(&checksum_file("/etc/x", Some(bad))).unwrap_err();
             assert!(
                 format!("{err}").contains("checksum"),
                 "'{bad}' must be rejected: {err}"
@@ -906,50 +905,26 @@ mod tests {
     fn allows_empty_file_content() {
         use crate::config::models::FileContent;
 
-        let ok = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/flag".into(),
-                content: FileContent::Text(String::new()),
-                executable: false,
-                checksum: None,
-                source: None,
-                mode: None,
-                secret_bearing: false,
-                replace_dir: false,
-            }]),
-            ..empty_root()
-        };
-        assert!(validate_root(&ok).is_ok(), "empty file content is allowed");
+        let ok = vec![FileSpec {
+            path: "/etc/flag".into(),
+            content: FileContent::Text(String::new()),
+            ..Default::default()
+        }];
+        assert!(validate_files(&ok).is_ok(), "empty file content is allowed");
 
-        let rel = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "etc/flag".into(),
-                content: FileContent::Text("x".into()),
-                executable: false,
-                checksum: None,
-                source: None,
-                mode: None,
-                secret_bearing: false,
-                replace_dir: false,
-            }]),
-            ..empty_root()
-        };
-        assert_rejects(&rel, "must be absolute");
+        let rel = vec![FileSpec {
+            path: "etc/flag".into(),
+            content: FileContent::Text("x".into()),
+            ..Default::default()
+        }];
+        assert_files_rejects(&rel, "must be absolute");
 
-        let dotdot = Root {
-            files: Some(vec![crate::config::models::File {
-                path: "/etc/../flag".into(),
-                content: FileContent::Text("x".into()),
-                executable: false,
-                checksum: None,
-                source: None,
-                mode: None,
-                secret_bearing: false,
-                replace_dir: false,
-            }]),
-            ..empty_root()
-        };
-        assert_rejects(&dotdot, "must not contain '..'");
+        let dotdot = vec![FileSpec {
+            path: "/etc/../flag".into(),
+            content: FileContent::Text("x".into()),
+            ..Default::default()
+        }];
+        assert_files_rejects(&dotdot, "must not contain '..'");
     }
 
     #[test]
