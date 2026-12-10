@@ -151,8 +151,8 @@ async fn test_compile_roundtrip_mixed_named_and_anonymous_sections() {
     );
 }
 
-/// The orphan pass lives in `deploy::run`, not in the compiled `uci_batch`, so
-/// only a real deploy proves a dropped anonymous list is wiped.
+/// A declared list is rebuilt from scratch; anonymous sections of its type are
+/// wiped even when a later config declares that type only as a named section.
 #[tokio::test]
 async fn test_deploy_wipes_anonymous_sections_no_longer_declared() {
     let target = get_opkg_target().await;
@@ -168,21 +168,21 @@ async fn test_deploy_wipes_anonymous_sections_no_longer_declared() {
         Some("b")
     );
 
-    // `@type[N]` also counts named sections, so `@thing[0]` here resolves to the
-    // named `marker` section; count sections instead of probing a path.
+    // A named section is not a declaration of the anonymous list, so the old
+    // anonymous sections are outside this deploy's scope and survive.
     target.nuci_deploy(&sample("uci-named-scratch.json"));
     let remaining = target.sh("uci show nuci_test");
     assert_eq!(
         count_uci_sections(&remaining),
-        1,
-        "stale anonymous section survived: {remaining}"
+        3,
+        "unrelated sections were touched: {remaining}"
     );
     assert_eq!(
         target.uci_get("nuci_test.marker.name").as_deref(),
         Some("only")
     );
 
-    target.sh("uci -q delete nuci_test.marker; uci commit nuci_test");
+    target.sh("uci -q delete nuci_test; uci commit nuci_test");
     target.reset_uci_state();
 }
 

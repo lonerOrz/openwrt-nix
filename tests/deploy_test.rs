@@ -208,7 +208,23 @@ async fn test_section_deletion() {
         target.uci_exists("network.guest"),
         "guest section not added"
     );
+
+    // A deploy manages only what the config declares: an undeclared section
+    // survives a reset.
     target.reset_uci_state();
+    assert!(
+        target.uci_exists("network.guest"),
+        "deploy must leave an undeclared section alone"
+    );
+
+    // `remove` is the only way to delete a named section.
+    let json = serde_json::json!({
+        "packageManager": "opkg",
+        "settings": {},
+        "remove": ["network.guest"]
+    });
+    let path = write_tmp_json(json.to_string());
+    target.nuci_deploy(&path);
     assert!(
         !target.uci_exists("network.guest"),
         "guest section should have been removed"

@@ -47,8 +47,8 @@ async fn test_opkg_full_lifecycle() {
     assert!(
         target
             .sh("cat /etc/opkg/customfeeds.conf")
-            .contains("downloads.openwrt.org"),
-        "opkg customfeeds.conf should use official OpenWrt feed"
+            .contains("archive.openwrt.org"),
+        "opkg customfeeds.conf should use the configured OpenWrt feed"
     );
 
     let file_content = target.sh("cat /etc/nuci-managed.txt");
@@ -95,9 +95,11 @@ async fn test_opkg_full_lifecycle() {
     target.sh("uci set network.guest=interface; uci set network.guest.proto='dhcp'; uci add system system; uci set system.@system[-1].hostname='ghost'; uci commit");
     target.reset_uci_state();
     assert!(
-        !target.uci_exists("network.guest"),
-        "orphan guest should be gone"
+        target.uci_exists("network.guest"),
+        "an undeclared section survives a declarative deploy"
     );
+    target.sh("uci delete network.guest; uci commit network");
+    assert!(!target.uci_exists("network.guest"), "cleanup failed");
     let remaining = target.sh("uci show system");
     let count = count_uci_sections(&remaining);
     assert_eq!(
@@ -140,7 +142,7 @@ async fn test_apk_full_lifecycle() {
         target
             .sh("cat /etc/apk/repositories.d/customfeeds.list")
             .contains("downloads.openwrt.org"),
-        "apk customfeeds.list should use official OpenWrt feed"
+        "apk customfeeds.list should use the configured OpenWrt feed"
     );
 
     let file_content = target.sh("cat /etc/nuci-managed.txt");
@@ -177,9 +179,11 @@ async fn test_apk_full_lifecycle() {
     target.sh("uci set network.guest=interface; uci set network.guest.proto='dhcp'; uci add system system; uci set system.@system[-1].hostname='ghost'; uci commit");
     target.reset_uci_state();
     assert!(
-        !target.uci_exists("network.guest"),
-        "orphan guest should be gone"
+        target.uci_exists("network.guest"),
+        "an undeclared section survives a declarative deploy"
     );
+    target.sh("uci delete network.guest; uci commit network");
+    assert!(!target.uci_exists("network.guest"), "cleanup failed");
     let remaining = target.sh("uci show system");
     let count = count_uci_sections(&remaining);
     assert_eq!(
