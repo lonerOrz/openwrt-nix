@@ -9,10 +9,10 @@ use crate::compile::secrets::SecretPolicy;
 use crate::compile::uci::render_wipe;
 use crate::config::models::{PkgBackend, Section};
 use crate::config::uci_key::{anonymous_section_type, is_named_section_key};
-use crate::config::validation::is_valid_uci_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
+use crate::target::desired::{desired, raw_uci_protected_types};
 use crate::target::diff::{
-    SERVICE_SEPARATOR, build_discovery_command, extract_desired_map, parse_services, parse_uci_show,
+    SERVICE_SEPARATOR, build_discovery_command, parse_services, parse_uci_show,
 };
 use crate::utils::error::ConfigError;
 use indexmap::IndexMap;
@@ -214,31 +214,6 @@ fn get_local_deployer_key() -> Option<String> {
         .and_then(|s| s.lines().next().map(String::from))
 }
 
-/// Anonymous `(config, type)` pairs a `rawUci` line may create or address; the
-/// orphan wipe runs before raw lines, so a type they still reference must survive
-/// or `uci set firewall.@rule[0].x=y` fails.
-fn raw_uci_protected_types(raw: &[String]) -> BTreeSet<(&str, &str)> {
-    let mut out = BTreeSet::new();
-    for line in raw {
-        for token in line.split_whitespace() {
-            if let Some((config, rest)) = token.split_once(".@") {
-                let ty = rest.split('[').next().unwrap_or("");
-                if is_valid_uci_type(config) && is_valid_uci_type(ty) {
-                    out.insert((config, ty));
-                }
-            }
-        }
-        // `uci add <config> <type>` names the type without an `@` path.
-        if let Some(rest) = line.trim().strip_prefix("uci add ") {
-            let mut parts = rest.split_whitespace();
-            if let (Some(config), Some(ty)) = (parts.next(), parts.next()) {
-                out.insert((config, ty));
-            }
-        }
-    }
-    out
-}
-
 fn orphan_delete_commands(
     remote: &BTreeMap<String, String>,
     desired: &IndexMap<String, IndexMap<String, Section>>,
@@ -372,7 +347,15 @@ pub fn run(
         remote_map = parse_uci_show(uci_output);
     }
 
-    let desired_map = extract_desired_map(&compiled.resolved_root.settings);
+    let desired_map = desired(
+        &compiled.resolved_root.settings,
+        compiled
+            .resolved_root
+            .raw_uci
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .map;
     let orphan_cmds = orphan_delete_commands(
         &remote_map,
         &compiled.resolved_root.settings,

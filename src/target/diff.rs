@@ -3,13 +3,14 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::compile::pipeline::compile_config;
-use crate::config::models::{PkgBackend, Section};
+use crate::config::models::PkgBackend;
 use crate::config::package::PackageAction;
-use crate::config::uci_key::{
-    anonymous_option_key, anonymous_section_key, named_option_key, named_section_key,
-};
+use crate::config::uci_key::anonymous_section_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::deploy::{SshExec, secret_policy};
+use crate::target::desired::{
+    Desired, LIST_SEP, desired, protected_undeclared_types, raw_uci_configs,
+};
 use crate::utils::error::ConfigError;
 
 pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
@@ -97,69 +98,6 @@ pub(crate) fn parse_services(output: &str) -> BTreeMap<String, String> {
     map
 }
 
-pub(crate) fn extract_desired_map(
-    configs: &indexmap::IndexMap<String, indexmap::IndexMap<String, Section>>,
-) -> BTreeMap<String, String> {
-    use crate::config::uci_layout::SectionIndex;
-
-    let mut map = BTreeMap::new();
-
-    for (config_name, sections) in configs {
-        // Same shared index as the generator, so remote keys stay aligned.
-        let mut index = SectionIndex::new();
-        for (section_name, section) in sections {
-            match section {
-                Section::Named(section) => {
-                    map.insert(
-                        named_section_key(config_name, section_name),
-                        section.section_type.clone(),
-                    );
-                    index.place_named(&section.section_type);
-                    for (opt, val) in &section.options {
-                        if let Some(s) = val_str(val) {
-                            map.insert(named_option_key(config_name, section_name, opt), s);
-                        }
-                    }
-                }
-                Section::List(arr) => {
-                    for item in arr.iter() {
-                        let ty = item.section_type.as_str();
-                        let idx = index.place_anonymous(ty);
-                        map.insert(anonymous_section_key(config_name, ty, idx), ty.to_string());
-                        for (opt, val) in &item.options {
-                            if let Some(s) = val_str(val) {
-                                map.insert(anonymous_option_key(config_name, ty, idx, opt), s);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    map
-}
-
-// \u{1f} (Unit Separator) cannot occur in a UCI value, so it delimits list
-// elements without escaping.
-const LIST_SEP: &str = "\u{1f}";
-
-fn val_str(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
-        serde_json::Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().filter_map(val_str).collect();
-            if items.is_empty() {
-                None
-            } else {
-                Some(items.join(LIST_SEP))
-            }
-        }
-        _ => None,
-    }
-}
-
 fn split_uci_quoted(v: &str) -> Option<Vec<String>> {
     let trimmed = v.trim();
     if !trimmed.starts_with('\'') || trimmed.len() < 2 {
@@ -198,6 +136,20 @@ fn split_uci_quoted(v: &str) -> Option<Vec<String>> {
 
 fn show_val(s: &str) -> String {
     s.replace(LIST_SEP, ", ")
+}
+
+/// Whether `rawUci` deletes `key` or a section containing it.
+fn removed_under(key: &str, removed: &BTreeSet<String>) -> bool {
+    let mut prefix = key;
+    loop {
+        if removed.contains(prefix) {
+            return true;
+        }
+        match prefix.rsplit_once('.') {
+            Some((parent, _)) => prefix = parent,
+            None => return false,
+        }
+    }
 }
 
 fn sanitize_uci_value(v: &str) -> String {
@@ -279,15 +231,26 @@ pub(crate) fn run_with(
     )?;
     // Comparison must use plaintext: a rotated secret changes the value, and a
     // masked comparison would report every secret as unchanged.
-    let desired = extract_desired_map(&compiled.resolved_root.settings);
-    let masked_desired = extract_desired_map(&compiled.masked_root.settings);
-
-    let managed: Vec<&str> = compiled
+    let raw_uci = compiled
         .resolved_root
-        .settings
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
+        .raw_uci
+        .as_deref()
+        .unwrap_or_default();
+    let Desired {
+        map: desired_map,
+        removed,
+    } = desired(&compiled.resolved_root.settings, raw_uci);
+    let masked_desired = desired(
+        &compiled.masked_root.settings,
+        compiled.masked_root.raw_uci.as_deref().unwrap_or_default(),
+    )
+    .map;
+
+    let protected = protected_undeclared_types(&compiled.resolved_root.settings, raw_uci);
+
+    let mut configs: BTreeSet<String> = compiled.resolved_root.settings.keys().cloned().collect();
+    configs.extend(raw_uci_configs(raw_uci));
+    let managed: Vec<&str> = configs.iter().map(String::as_str).collect();
 
     if managed.is_empty() {
         let _ = writeln!(out, "No settings defined in config.");
@@ -350,16 +313,17 @@ pub(crate) fn run_with(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let all_keys: BTreeSet<&String> = remote.keys().chain(desired.keys()).collect();
+    let all_keys: BTreeSet<&String> = remote.keys().chain(desired_map.keys()).collect();
     // A changed masked value marks the key secret-bearing; a plain value that
     // contains a secret substring is over-masked, which errs safe.
-    let secret_bearing: BTreeSet<&str> = desired
+    let secret_bearing: BTreeSet<&str> = desired_map
         .iter()
         .filter(|(key, value)| masked_desired.get(*key) != Some(*value))
         .map(|(key, _)| key.as_str())
         .collect();
 
     let (mut adds, mut dels, mut mods, mut same) = (0u32, 0u32, 0u32, 0u32);
+    let mut ignored = 0u32;
     let mut affected = BTreeSet::new();
 
     let _ = writeln!(
@@ -374,8 +338,18 @@ pub(crate) fn run_with(
     }
 
     for key in all_keys {
+        // A raw line protects a type from the orphan wipe, so its other sections
+        // survive deploy: only what the raw lines touch is a real change.
+        if !desired_map.contains_key(key)
+            && let Some((config, ty)) = anonymous_section_type(key)
+            && protected.contains(&format!("{config}.@{ty}"))
+            && !removed_under(key, &removed)
+        {
+            ignored += 1;
+            continue;
+        }
         let carries_secret = secret_bearing.contains(key.as_str());
-        match (remote.get(key), desired.get(key)) {
+        match (remote.get(key), desired_map.get(key)) {
             (None, Some(d)) => {
                 let shown = if config.show_secrets {
                     d.as_str()
@@ -427,6 +401,12 @@ pub(crate) fn run_with(
         out,
         "\n\x1b[1mSummary:\x1b[0m \x1b[32m{adds} to add\x1b[0m, \x1b[31m{dels} to remove\x1b[0m, \x1b[33m{mods} to change\x1b[0m, {same} unchanged."
     );
+    if ignored > 0 {
+        let _ = writeln!(
+            out,
+            "\x1b[90m{ignored} key(s) of a rawUci-protected type were ignored.\x1b[0m"
+        );
+    }
 
     if !affected.is_empty() {
         let _ = writeln!(
@@ -523,6 +503,7 @@ pub(crate) fn run_with(
 mod tests {
     use super::*;
     use crate::target::deploy::DeployConfig;
+    use crate::target::desired::val_str;
 
     struct DiffSsh {
         uci_show: String,
@@ -606,6 +587,114 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    fn run_with_uci(config_json: &str, uci_show: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), config_json).unwrap();
+        let ssh = DiffSsh {
+            uci_show: uci_show.to_string(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &dir.path().join("config.json"),
+            "root@target",
+            &diff_config(false, false),
+            None,
+            &ssh,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn raw_uci_secret_is_masked_in_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"packageManager":"opkg","settings":{"wireless":{"default_radio0":{"_type":"wifi-iface","ssid":"home"}}},"rawUci":["uci set wireless.default_radio0.key='@wifi_pass@'"]}"#,
+        )
+        .unwrap();
+        let secrets = secrets_dir("hunter2");
+        let ssh = DiffSsh {
+            uci_show: "wireless.default_radio0=wifi-iface\nwireless.default_radio0.ssid='home'\nwireless.default_radio0.key='old'".into(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &dir.path().join("config.json"),
+            "root@target",
+            &diff_config(false, false),
+            Some(secrets.path()),
+            &ssh,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap()
+        );
+        assert!(
+            report.contains("wireless.default_radio0.key=<secret:wifi_pass>"),
+            "{report}"
+        );
+        assert!(!report.contains("hunter2"), "{report}");
+    }
+
+    #[test]
+    fn raw_uci_value_change_is_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"network":{"lan":{"_type":"interface","proto":"static"}}},"rawUci":["uci set network.lan.proto='pppoe'"]}"#,
+            "network.lan=interface\nnetwork.lan.proto='static'",
+        );
+        assert!(report.contains("- network.lan.proto=static"), "{report}");
+        assert!(report.contains("+ network.lan.proto=pppoe"), "{report}");
+    }
+
+    #[test]
+    fn protected_type_keeps_untouched_sections_out_of_the_report() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci set firewall.@rule[0].dest='wan'"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'",
+        );
+        assert!(report.contains("+ firewall.@rule[0].dest=wan"), "{report}");
+        assert!(!report.contains("- firewall.@rule[0]"), "{report}");
+        assert!(!report.contains("@rule[0].target"), "{report}");
+        assert!(
+            report.contains("2 key(s) of a rawUci-protected type were ignored"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn protected_type_section_removed_by_raw_uci_is_reported() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{}},"rawUci":["uci delete firewall.@rule[0]"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'",
+        );
+        assert!(report.contains("- firewall.@rule[0]=rule"), "{report}");
+        assert!(
+            report.contains("- firewall.@rule[0].target=ACCEPT"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn declared_anonymous_type_is_compared_even_when_raw_uci_references_it() {
+        let report = run_with_uci(
+            r#"{"packageManager":"opkg","settings":{"firewall":{"rule":[{"_type":"rule","target":"ACCEPT"}]}},"rawUci":["uci set firewall.@rule[0].target='DROP'"]}"#,
+            "firewall.@rule[0]=rule\nfirewall.@rule[0].target='ACCEPT'\nfirewall.@rule[1]=rule\nfirewall.@rule[1].target='REJECT'",
+        );
+        assert!(
+            report.contains("+ firewall.@rule[0].target=DROP"),
+            "{report}"
+        );
+        assert!(report.contains("- firewall.@rule[1]"), "{report}");
     }
 
     #[test]
@@ -761,7 +850,7 @@ mod tests {
 
     #[test]
 
-    fn extract_desired_map_indexes_anonymous_sections_per_type() {
+    fn desired_map_indexes_anonymous_sections_per_type() {
         use crate::config::models::{Section, SectionData};
         use indexmap::IndexMap;
         use serde_json::Value;
@@ -788,7 +877,7 @@ mod tests {
         let mut configs = IndexMap::new();
         configs.insert("firewall".into(), sections);
 
-        let map = extract_desired_map(&configs);
+        let map = desired(&configs, &[]).map;
         assert!(map.contains_key("firewall.@rule[0]"));
         assert!(map.contains_key("firewall.@redirect[0]"));
         assert!(map.contains_key("firewall.@rule[1]"));
@@ -808,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_desired_map_named_section_shifts_anonymous_index() {
+    fn desired_map_named_section_shifts_anonymous_index() {
         use crate::config::models::{Section, SectionData};
         use indexmap::IndexMap;
         use serde_json::Value;
@@ -830,7 +919,7 @@ mod tests {
         let mut configs = IndexMap::new();
         configs.insert("firewall".into(), sections);
 
-        let map = extract_desired_map(&configs);
+        let map = desired(&configs, &[]).map;
         assert_eq!(map.get("firewall.docker"), Some(&"zone".to_string()));
         assert_eq!(map.get("firewall.docker.name"), Some(&"docker".to_string()));
         assert_eq!(map.get("firewall.@zone[1].name"), Some(&"lan".to_string()));
