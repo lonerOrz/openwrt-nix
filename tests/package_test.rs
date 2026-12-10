@@ -104,6 +104,8 @@ async fn test_apk_local_package_install_and_cleanup() {
         identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
         force: true,
         no_sops: true,
+        show_secrets: false,
+        require_resolved: false,
         watchdog_timeout: 10,
         verbose: false,
     };

@@ -8,7 +8,19 @@ use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 
-/// Decrypted secret values by key; plaintext is reachable only via [`SecretMap::get`].
+/// How `@name@` placeholders are handled while compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPolicy {
+    /// Decrypt and inline; an unresolved placeholder is an error.
+    Decrypt,
+    /// Do not decrypt; placeholders pass through verbatim.
+    KeepPlaceholders,
+    /// Reject unresolved placeholders, so an image build cannot bake one in.
+    RejectPlaceholders,
+}
+
+/// Decrypted secret values by key; plaintext is reachable only through `get` and the
+/// crate-private `as_map`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretMap {
     inner: HashMap<String, String>,
@@ -38,6 +50,37 @@ impl SecretMap {
     /// Secret identifiers (not values) — safe to log.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.inner.keys().map(|k| k.as_str())
+    }
+
+    /// Plaintext values, for resolving the real twin; never display them.
+    pub(crate) fn as_map(&self) -> &HashMap<String, String> {
+        &self.inner
+    }
+
+    pub fn masked(&self) -> HashMap<String, String> {
+        self.inner
+            .keys()
+            .map(|name| (name.clone(), format!("<secret:{name}>")))
+            .collect()
+    }
+
+    /// Replace each secret plaintext with `<secret:name>`; longest value first, so a
+    /// shorter value cannot split a longer one.
+    pub fn redact(&self, text: &str) -> String {
+        let mut values: Vec<(&str, &str)> = self
+            .inner
+            .iter()
+            .map(|(name, value)| (value.as_str(), name.as_str()))
+            .collect();
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+
+        let mut out = text.to_string();
+        for (value, name) in values {
+            if !value.is_empty() && out.contains(value) {
+                out = out.replace(value, &format!("<secret:{name}>"));
+            }
+        }
+        out
     }
 }
 
@@ -111,9 +154,12 @@ fn insert_secrets(
     }
 }
 
+/// A syntactically valid but unknown placeholder errors when `strict`; an invalid
+/// (non-identifier) one always passes through.
 pub(crate) fn interpolate_secrets<'a>(
     option_val: &'a str,
     secrets: &HashMap<String, String>,
+    strict: bool,
 ) -> Result<Cow<'a, str>, ConfigError> {
     if !option_val.contains('@') {
         return Ok(Cow::Borrowed(option_val));
@@ -142,7 +188,7 @@ pub(crate) fn interpolate_secrets<'a>(
                         c.is_ascii_alphanumeric() || ['_', '-', '.', '[', ']'].contains(&c)
                     });
 
-                if is_valid_identifier {
+                if is_valid_identifier && strict {
                     return Err(ConfigError::Validation(format!(
                         "No secret named '{secret_name}' is defined (referenced as @{secret_name}@)"
                     )));
@@ -163,15 +209,19 @@ pub(crate) fn interpolate_secrets<'a>(
     }
 }
 
-fn resolve_value(val: &mut Value, secrets: &HashMap<String, String>) -> Result<(), ConfigError> {
+fn resolve_value(
+    val: &mut Value,
+    secrets: &HashMap<String, String>,
+    strict: bool,
+) -> Result<(), ConfigError> {
     match val {
         Value::String(s) => {
-            let interpolated = interpolate_secrets(s, secrets)?;
+            let interpolated = interpolate_secrets(s, secrets, strict)?;
             *s = interpolated.into_owned();
         }
         Value::Array(arr) => {
             for item in arr {
-                resolve_value(item, secrets)?;
+                resolve_value(item, secrets, strict)?;
             }
         }
         _ => {}
@@ -180,11 +230,11 @@ fn resolve_value(val: &mut Value, secrets: &HashMap<String, String>) -> Result<(
 }
 
 /// Resolve `@name@` placeholders in `settings`, feeds, `rawUci`, text `files` and
-/// `sshKeys`; never `packages`, `localPackages` or base64 content. Placeholders
-/// are project-local (`@name@`), not sops-nix's `{{name}}`; unknown ids error.
+/// `sshKeys`; `packages`, `localPackages` and base64 content are never touched.
 pub(crate) fn resolve_secrets(
     mut root: Root,
     secrets: &HashMap<String, String>,
+    strict: bool,
 ) -> Result<Root, ConfigError> {
     for sections in root.settings.values_mut() {
         for section in sections.values_mut() {
@@ -192,13 +242,13 @@ pub(crate) fn resolve_secrets(
                 Section::List(arr) => {
                     for section in arr {
                         for (_, v) in section.options.iter_mut() {
-                            resolve_value(v, secrets)?;
+                            resolve_value(v, secrets, strict)?;
                         }
                     }
                 }
                 Section::Named(section) => {
                     for (_, v) in section.options.iter_mut() {
-                        resolve_value(v, secrets)?;
+                        resolve_value(v, secrets, strict)?;
                     }
                 }
             }
@@ -214,7 +264,7 @@ pub(crate) fn resolve_secrets(
         .flatten()
         {
             for feed in feeds {
-                let interpolated = interpolate_secrets(feed, secrets)?;
+                let interpolated = interpolate_secrets(feed, secrets, strict)?;
                 *feed = interpolated.into_owned();
             }
         }
@@ -222,7 +272,7 @@ pub(crate) fn resolve_secrets(
 
     if let Some(raw) = &mut root.raw_uci {
         for line in raw.iter_mut() {
-            let interpolated = interpolate_secrets(line, secrets)?;
+            let interpolated = interpolate_secrets(line, secrets, strict)?;
             *line = interpolated.into_owned();
         }
     }
@@ -230,14 +280,14 @@ pub(crate) fn resolve_secrets(
     if let Some(files) = &mut root.files {
         for file in files.iter_mut() {
             if let FileContent::Text(text) = &mut file.content {
-                let interpolated = interpolate_secrets(text, secrets)?;
+                let interpolated = interpolate_secrets(text, secrets, strict)?;
                 file.content = FileContent::Text(interpolated.into_owned());
             }
         }
     }
 
     for key in root.ssh_keys.iter_mut() {
-        let interpolated = interpolate_secrets(key, secrets)?;
+        let interpolated = interpolate_secrets(key, secrets, strict)?;
         *key = interpolated.into_owned();
     }
 
@@ -439,45 +489,137 @@ mod tests {
 
     #[test]
     fn interpolate_no_at() {
-        let s = interpolate_secrets("plain text", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("plain text", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "plain text");
     }
 
     #[test]
     fn interpolate_empty_secrets_errors_on_valid_placeholder() {
-        let err = interpolate_secrets("@secret@", &HashMap::new()).unwrap_err();
+        let err = interpolate_secrets("@secret@", &HashMap::new(), true).unwrap_err();
         assert!(format!("{err}").contains("secret"));
     }
 
     #[test]
     fn interpolate_single_secret() {
-        let s =
-            interpolate_secrets("key=@wifi_key@", &secrets(&[("wifi_key", "hunter2")])).unwrap();
+        let s = interpolate_secrets("key=@wifi_key@", &secrets(&[("wifi_key", "hunter2")]), true)
+            .unwrap();
         assert_eq!(s.as_ref(), "key=hunter2");
     }
 
     #[test]
     fn interpolate_multiple_secrets() {
-        let s = interpolate_secrets("@a@_@b@", &secrets(&[("a", "x"), ("b", "y")])).unwrap();
+        let s = interpolate_secrets("@a@_@b@", &secrets(&[("a", "x"), ("b", "y")]), true).unwrap();
         assert_eq!(s.as_ref(), "x_y");
     }
 
     #[test]
     fn interpolate_missing_secret_errors() {
-        let err = interpolate_secrets("@missing@", &secrets(&[("other", "v")])).unwrap_err();
+        let err = interpolate_secrets("@missing@", &secrets(&[("other", "v")]), true).unwrap_err();
         assert!(format!("{err}").contains("missing"));
     }
 
     #[test]
     fn interpolate_non_identifier_passthrough() {
-        let s = interpolate_secrets("@not valid@", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("@not valid@", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "@not valid@");
     }
 
     #[test]
     fn interpolate_at_boundary_only() {
-        let s = interpolate_secrets("@@", &secrets(&[])).unwrap();
+        let s = interpolate_secrets("@@", &secrets(&[]), true).unwrap();
         assert_eq!(s.as_ref(), "@@");
+    }
+
+    #[test]
+    fn interpolate_lenient_keeps_unknown_placeholder() {
+        let s = interpolate_secrets("@missing@", &HashMap::new(), false).unwrap();
+        assert_eq!(s.as_ref(), "@missing@");
+    }
+
+    #[test]
+    fn interpolate_lenient_keeps_unknown_but_resolves_known() {
+        let s = interpolate_secrets("@a@_@unknown@", &secrets(&[("a", "x")]), false).unwrap();
+        assert_eq!(s.as_ref(), "x_@unknown@");
+    }
+
+    #[test]
+    fn interpolate_lenient_still_resolves_known_placeholders() {
+        let s = interpolate_secrets(
+            "key=@wifi_key@",
+            &secrets(&[("wifi_key", "hunter2")]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.as_ref(), "key=hunter2");
+    }
+
+    #[test]
+    fn interpolate_strict_errors_where_lenient_keeps() {
+        let secrets = secrets(&[("other", "v")]);
+        assert!(interpolate_secrets("@missing@", &secrets, true).is_err());
+        assert_eq!(
+            interpolate_secrets("@missing@", &secrets, false)
+                .unwrap()
+                .as_ref(),
+            "@missing@"
+        );
+    }
+
+    #[test]
+    fn resolve_secrets_lenient_keeps_placeholders_everywhere() {
+        let root = Root {
+            raw_uci: Some(vec!["uci set network.wan.username='@wan_user@'".into()]),
+            ssh_keys: vec!["ssh-ed25519 @pubkey@ user@host".into()],
+            ..section(
+                "wireless",
+                "radio0",
+                "wifi-iface",
+                IndexMap::from([("key".into(), Value::String("@wifi_pass@".into()))]),
+            )
+        };
+        let resolved = resolve_secrets(root, &HashMap::new(), false).unwrap();
+
+        if let Section::Named(s) = &resolved.settings["wireless"]["radio0"] {
+            assert_eq!(s.options["key"], "@wifi_pass@");
+        } else {
+            panic!("Expected Section::Named");
+        }
+        assert_eq!(
+            resolved.raw_uci.unwrap()[0],
+            "uci set network.wan.username='@wan_user@'"
+        );
+        assert_eq!(resolved.ssh_keys[0], "ssh-ed25519 @pubkey@ user@host");
+    }
+
+    #[test]
+    fn secret_map_masked_maps_names_to_display_tokens() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2"), ("api", "s3cr3t")]));
+        let masked = sm.masked();
+        assert_eq!(masked.len(), 2);
+        assert_eq!(masked["wifi_pass"], "<secret:wifi_pass>");
+        assert_eq!(masked["api"], "<secret:api>");
+        assert!(!masked.values().any(|v| v.contains("hunter2")));
+    }
+
+    #[test]
+    fn redact_replaces_every_occurrence() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2")]));
+        let out = sm.redact("a=hunter2 b=hunter2");
+        assert_eq!(out, "a=<secret:wifi_pass> b=<secret:wifi_pass>");
+    }
+
+    #[test]
+    fn redact_longest_value_first() {
+        let sm = SecretMap::new(secrets(&[("short", "abc"), ("long", "abcdef")]));
+        assert_eq!(sm.redact("v=abcdef"), "v=<secret:long>");
+        assert_eq!(sm.redact("v=abc"), "v=<secret:short>");
+    }
+
+    #[test]
+    fn redact_without_secrets_returns_text_unchanged() {
+        let sm = SecretMap::new(secrets(&[("wifi_pass", "hunter2")]));
+        assert_eq!(sm.redact("nothing here"), "nothing here");
+        assert_eq!(SecretMap::default().redact("keeps @x@"), "keeps @x@");
     }
 
     #[test]
@@ -489,7 +631,7 @@ mod tests {
             IndexMap::from([("key".into(), Value::String("@wifi_pass@".into()))]),
         );
         let secs = secrets(&[("wifi_pass", "secret123")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
 
         if let Section::Named(section) = &resolved.settings["wireless"]["radio0"] {
             assert_eq!(section.options["key"], "secret123");
@@ -506,7 +648,7 @@ mod tests {
             "wifi-iface",
             IndexMap::from([("key".into(), Value::String("@missing_secret@".into()))]),
         );
-        let err = resolve_secrets(root, &secrets(&[("other", "v")])).unwrap_err();
+        let err = resolve_secrets(root, &secrets(&[("other", "v")]), true).unwrap_err();
         assert!(format!("{err}").contains("missing_secret"));
     }
 
@@ -518,7 +660,7 @@ mod tests {
             "wifi-iface",
             IndexMap::from([("key".into(), Value::String("plain".into()))]),
         );
-        let resolved = resolve_secrets(root, &HashMap::new()).unwrap();
+        let resolved = resolve_secrets(root, &HashMap::new(), true).unwrap();
         if let Section::Named(section) = &resolved.settings["config"]["test"] {
             assert_eq!(section.section_type, "wifi-iface");
             assert_eq!(section.options["key"], "plain");
@@ -535,7 +677,7 @@ mod tests {
             "test",
             IndexMap::from([("key".into(), Value::String("@secret@".into()))]),
         );
-        let err = resolve_secrets(root, &HashMap::new()).unwrap_err();
+        let err = resolve_secrets(root, &HashMap::new(), true).unwrap_err();
         assert!(format!("{err}").contains("secret"));
     }
 
@@ -548,7 +690,7 @@ mod tests {
             IndexMap::from([("Port".into(), Value::String("@port@".into()))]),
         );
         let secs = secrets(&[("port", "22")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         if let Section::List(arr) = &resolved.settings["dropbear"]["dropbear"] {
             assert_eq!(arr[0].options["Port"], "22");
             assert_eq!(arr[0].section_type, "dropbear");
@@ -569,7 +711,7 @@ mod tests {
         };
 
         let secs = secrets(&[("repo_name", "custom")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         let feeds = resolved.package_sources.unwrap().opkg_feeds.unwrap();
         assert_eq!(feeds[0], "src/gz custom https://example.com");
     }
@@ -586,7 +728,7 @@ mod tests {
         };
 
         let secs = secrets(&[("repo_host", "downloads.openwrt.org")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         let repos = resolved.package_sources.unwrap().apk_repositories.unwrap();
         assert_eq!(repos[0], "https://downloads.openwrt.org/packages");
     }
@@ -598,7 +740,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("wan_user", "alice")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         assert_eq!(
             resolved.raw_uci.unwrap()[0],
             "uci set network.wan.username='alice'"
@@ -617,7 +759,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("api_token", "s3cr3t")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         match &resolved.files.unwrap()[0].content {
             FileContent::Text(s) => assert_eq!(s, "token=s3cr3t"),
             other => panic!("expected Text, got {other:?}"),
@@ -636,7 +778,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("not_a_secret", "leaked")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         match &resolved.files.unwrap()[0].content {
             FileContent::Base64(b64) => assert_eq!(b64, "QG5vdF9hX3NlY3JldEA="),
             other => panic!("expected Base64, got {other:?}"),
@@ -650,7 +792,7 @@ mod tests {
             ..root(IndexMap::new())
         };
         let secs = secrets(&[("pubkey", "AAAAC3NzaC1lZDI1NTE5AAAAIExample")]);
-        let resolved = resolve_secrets(root, &secs).unwrap();
+        let resolved = resolve_secrets(root, &secs, true).unwrap();
         assert_eq!(
             resolved.ssh_keys[0],
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
@@ -994,10 +1136,10 @@ mod tests {
 
     #[test]
     fn unclosed_marker_passthrough() {
-        let s = interpolate_secrets("my@unclosed", &HashMap::new()).unwrap();
+        let s = interpolate_secrets("my@unclosed", &HashMap::new(), true).unwrap();
         assert_eq!(s.as_ref(), "my@unclosed");
 
-        let err = interpolate_secrets("has@in@middle@here", &HashMap::new()).unwrap_err();
+        let err = interpolate_secrets("has@in@middle@here", &HashMap::new(), true).unwrap_err();
         let msg = format!("{err}");
         // Match the full sentence: "in" alone would pass on many messages.
         assert!(

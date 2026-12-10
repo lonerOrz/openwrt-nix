@@ -1,17 +1,23 @@
 use crate::compile::generator::{serialize_package_management, serialize_uci};
 use crate::compile::secrets::SecretMap;
-use crate::compile::secrets::{decrypt_sops_mem, load_secrets_dir, merge_secrets, resolve_secrets};
-use crate::config::models::PkgBackend;
+use crate::compile::secrets::{
+    SecretPolicy, decrypt_sops_mem, load_secrets_dir, merge_secrets, resolve_secrets,
+};
+use crate::config::models::{PkgBackend, Root};
 use crate::config::validation::validate_root;
 use crate::utils::error::ConfigError;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 pub struct CompiledConfig {
     /// UCI operations (typed sections, rawUci) only — no package-manager commands.
     pub uci_batch: String,
     pub package_commands: String,
-    pub resolved_root: crate::config::models::Root,
+    /// Rendered from `masked_root`, so it is safe to display.
+    pub masked_package_commands: String,
+    pub resolved_root: Root,
+    /// `resolved_root` with every secret value replaced by `<secret:name>`; safe to display.
+    pub masked_root: Root,
     /// Decrypted secrets; read one value via `secrets.get(name)`.
     pub secrets: SecretMap,
 }
@@ -21,6 +27,11 @@ impl std::fmt::Debug for CompiledConfig {
         f.debug_struct("CompiledConfig")
             .field("uci_batch_len", &self.uci_batch.len())
             .field("package_commands_len", &self.package_commands.len())
+            .field(
+                "masked_package_commands_len",
+                &self.masked_package_commands.len(),
+            )
+            .field("secret_count", &self.secrets.len())
             .finish()
     }
 }
@@ -46,17 +57,18 @@ pub fn read_package_manager_hint(json_path: &Path) -> Result<PackageHint, Config
 pub fn compile_config(
     json_path: &Path,
     secrets_dir: Option<&Path>,
-    skip_sops: bool,
+    policy: SecretPolicy,
     backend: Option<PkgBackend>,
 ) -> Result<CompiledConfig, ConfigError> {
     let file = std::fs::File::open(json_path)?;
     let root: crate::config::models::Root = serde_json::from_reader(std::io::BufReader::new(file))?;
     validate_root(&root)?;
 
-    let mut secrets = if skip_sops {
-        HashMap::new()
-    } else {
+    let strict = policy != SecretPolicy::KeepPlaceholders;
+    let mut secrets = if policy == SecretPolicy::Decrypt {
         decrypt_sops_mem(&root)?
+    } else {
+        HashMap::new()
     };
 
     if let Some(dir) = secrets_dir {
@@ -67,61 +79,30 @@ pub fn compile_config(
         merge_secrets(&mut secrets, dir_secrets)?;
     }
 
-    let resolved_root = resolve_secrets(root, &secrets)?;
+    // Both twins resolve from the un-interpolated config; resolving the
+    // plaintext root again would find no placeholders left and leak the values.
+    let secrets = SecretMap::new(secrets);
+    let masked_root = if policy == SecretPolicy::Decrypt {
+        Some(resolve_secrets(root.clone(), &secrets.masked(), false)?)
+    } else {
+        None
+    };
+
+    let resolved_root = resolve_secrets(root, secrets.as_map(), strict)?;
+    let masked_root = masked_root.unwrap_or_else(|| resolved_root.clone());
 
     // Must run after secret interpolation: a secret substituted into a rawUci
     // line can inject shell metacharacters absent from the original config, and
     // rawUci is emitted verbatim.
     crate::config::validation::validate_raw_uci(resolved_root.raw_uci.as_deref())?;
-
-    let mut uci_batch = String::with_capacity(4096);
-    serialize_uci(&mut uci_batch, &resolved_root.settings)?;
-
-    if let Some(raw) = &resolved_root.raw_uci
-        && !raw.is_empty()
-    {
-        let mut needed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for line in raw {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("uci set ") {
-                if let Some(cfg) = rest.split('.').next().filter(|c| !c.is_empty()) {
-                    if !crate::config::validation::is_valid_config_name(cfg) {
-                        return Err(ConfigError::Validation(format!(
-                            "rawUci references an invalid UCI config name '{cfg}'"
-                        )));
-                    }
-                    needed.insert(cfg);
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("uci add ")
-                && let Some(cfg) = rest.split_whitespace().next().filter(|c| !c.is_empty())
-            {
-                if !crate::config::validation::is_valid_config_name(cfg) {
-                    return Err(ConfigError::Validation(format!(
-                        "rawUci references an invalid UCI config name '{cfg}'"
-                    )));
-                }
-                needed.insert(cfg);
-            }
-        }
-
-        if !needed.is_empty() {
-            uci_batch.push_str("\n# Ensure config files exist for raw UCI lines below\n");
-            for cfg in &needed {
-                uci_batch.push_str(&format!("touch /etc/config/{}\n", cfg));
-            }
-        }
-
-        uci_batch.push_str("\n# Raw UCI escape hatch (verbatim)\n");
-        for line in raw {
-            uci_batch.push_str(line.trim_end());
-            uci_batch.push('\n');
-        }
-    }
+    validate_raw_uci_config_names(resolved_root.raw_uci.as_deref())?;
 
     let backend = match backend {
         Some(b) => b,
         None => PkgBackend::try_from(resolved_root.package_manager.as_str())?,
     };
+
+    // Feeds are interpolated, so the package plan needs its own masked twin.
     let mut package_commands = String::with_capacity(1024);
     serialize_package_management(
         &mut package_commands,
@@ -129,13 +110,86 @@ pub fn compile_config(
         resolved_root.package_sources.as_ref(),
         resolved_root.packages.as_deref(),
     )?;
+    let mut masked_package_commands = String::with_capacity(1024);
+    serialize_package_management(
+        &mut masked_package_commands,
+        backend,
+        masked_root.package_sources.as_ref(),
+        masked_root.packages.as_deref(),
+    )?;
 
     Ok(CompiledConfig {
-        uci_batch,
+        uci_batch: try_render_uci_plan(&resolved_root)?,
         package_commands,
+        masked_package_commands,
         resolved_root,
-        secrets: SecretMap::new(secrets),
+        masked_root,
+        secrets,
     })
+}
+
+fn raw_uci_config_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let config = if let Some(rest) = trimmed.strip_prefix("uci set ") {
+        rest.split('.').next()
+    } else if let Some(rest) = trimmed.strip_prefix("uci add ") {
+        rest.split_whitespace().next()
+    } else {
+        None
+    };
+    config.filter(|c| !c.is_empty())
+}
+
+/// Reject a `rawUci` line whose `uci set`/`uci add` names a config that would
+/// produce an unusable `/etc/config/<name>` path.
+fn validate_raw_uci_config_names(raw: Option<&[String]>) -> Result<(), ConfigError> {
+    for line in raw.unwrap_or_default() {
+        if let Some(cfg) = raw_uci_config_name(line)
+            && !crate::config::validation::is_valid_config_name(cfg)
+        {
+            return Err(ConfigError::Validation(format!(
+                "rawUci references an invalid UCI config name '{cfg}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Render `root` as a UCI plan; the output is plaintext unless `root` is a masked twin.
+///
+/// # Panics
+/// If an option value is not representable as UCI. `validate_root` rejects those
+/// before a root is resolved, so only an unvalidated root can reach it.
+pub fn render_uci_plan(root: &Root) -> String {
+    try_render_uci_plan(root).expect("validated root must serialize")
+}
+
+fn try_render_uci_plan(root: &Root) -> Result<String, ConfigError> {
+    let mut plan = String::with_capacity(4096);
+    serialize_uci(&mut plan, &root.settings)?;
+
+    let Some(raw) = &root.raw_uci else {
+        return Ok(plan);
+    };
+    if raw.is_empty() {
+        return Ok(plan);
+    }
+
+    let needed: BTreeSet<&str> = raw.iter().filter_map(|l| raw_uci_config_name(l)).collect();
+
+    if !needed.is_empty() {
+        plan.push_str("\n# Ensure config files exist for raw UCI lines below\n");
+        for cfg in &needed {
+            plan.push_str(&format!("touch /etc/config/{cfg}\n"));
+        }
+    }
+
+    plan.push_str("\n# Raw UCI escape hatch (verbatim)\n");
+    for line in raw {
+        plan.push_str(line.trim_end());
+        plan.push('\n');
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -160,7 +214,8 @@ mod tests {
                 "rawUci": [ "uci rename system.@system[0]=sys0" ]
             }"#,
         );
-        let out = compile_config(json.path(), None, true, None).unwrap();
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert!(out.uci_batch.contains("uci rename system.@system[0]=sys0"));
         let raw_pos = out.uci_batch.find("uci rename").unwrap();
         let typed_pos = out.uci_batch.find("add system system").unwrap();
@@ -179,7 +234,8 @@ mod tests {
                 "rawUci": [ "uci add dropbear dropbear", "uci set network.lan.proto='static'" ]
             }"#,
         );
-        let out = compile_config(json.path(), None, true, None).unwrap();
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert!(out.uci_batch.contains("touch /etc/config/dropbear\n"));
         assert!(out.uci_batch.contains("touch /etc/config/network\n"));
         assert!(
@@ -201,8 +257,10 @@ mod tests {
                 ]
             }"#,
         );
-        let first = compile_config(json.path(), None, true, None).unwrap();
-        let second = compile_config(json.path(), None, true, None).unwrap();
+        let first =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
+        let second =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert_eq!(first.uci_batch, second.uci_batch);
         let touches: Vec<&str> = first
             .uci_batch
@@ -234,7 +292,13 @@ mod tests {
                 "rawUci": [ "uci set network.lan.proto='@proto@'" ]
             }"#,
         );
-        let err = compile_config(json.path(), Some(secrets_dir.path()), true, None).unwrap_err();
+        let err = compile_config(
+            json.path(),
+            Some(secrets_dir.path()),
+            SecretPolicy::RejectPlaceholders,
+            None,
+        )
+        .unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("shell metacharacter"),
@@ -253,7 +317,13 @@ mod tests {
                 "rawUci": [ "uci set network.lan.proto='@proto@'" ]
             }"#,
         );
-        let out = compile_config(json.path(), Some(secrets_dir.path()), true, None).unwrap();
+        let out = compile_config(
+            json.path(),
+            Some(secrets_dir.path()),
+            SecretPolicy::RejectPlaceholders,
+            None,
+        )
+        .unwrap();
         assert!(
             out.uci_batch.contains("uci set network.lan.proto='static'"),
             "got: {}",
@@ -269,7 +339,8 @@ mod tests {
                 \"settings\": { \"network\": { \"lan\": { \"_type\": \"interface\", \"proto\": \"a\\u0000b\" } } }\n\
             }",
         );
-        let err = compile_config(json.path(), None, true, None).unwrap_err();
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("cannot be stored reliably"),
@@ -285,7 +356,8 @@ mod tests {
                 \"settings\": { \"network\": { \"lan\": { \"_type\": \"interface\", \"proto\": \"a\\nb\" } } }\n\
             }",
         );
-        let err = compile_config(json.path(), None, true, None).unwrap_err();
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("cannot be stored reliably"),
@@ -304,7 +376,8 @@ mod tests {
                     \"key\": \"pass word\\twith tab\" } } }\n\
             }",
         );
-        let out = compile_config(json.path(), None, true, None).unwrap();
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert!(
             out.uci_batch
                 .contains("set wireless.radio0.ssid='My Net\u{e9}'"),
@@ -322,7 +395,8 @@ mod tests {
                     \"server\": [\"ok\", \"bad\\u0000value\"] } } }\n\
             }",
         );
-        let err = compile_config(json.path(), None, true, None).unwrap_err();
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("cannot be stored reliably"),
@@ -339,7 +413,8 @@ mod tests {
                 "rawUci": [ "uci set a b.c=1" ]
             }"#,
         );
-        let err = compile_config(json.path(), None, true, None).unwrap_err();
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
         assert!(
             format!("{err}").contains("invalid UCI config name"),
             "expected config-name error, got: {err}"
@@ -352,14 +427,16 @@ mod tests {
     #[test]
     fn raw_uci_absent_when_not_declared() {
         let json = write_json(r#"{ "packageManager": "opkg", "settings": {} }"#);
-        let out = compile_config(json.path(), None, true, None).unwrap();
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert!(!out.uci_batch.contains("Raw UCI escape hatch"));
     }
 
     #[test]
     fn unknown_package_manager_is_rejected() {
         let json = write_json(r#"{ "packageManager": "apt", "settings": {} }"#);
-        let err = compile_config(json.path(), None, true, None).unwrap_err();
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
         assert!(
             format!("{err}").contains("Unsupported package manager: apt"),
             "expected rejection, got: {err}"
@@ -369,7 +446,8 @@ mod tests {
     #[test]
     fn default_package_manager_is_opkg() {
         let json = write_json(r#"{ "settings": {} }"#);
-        let out = compile_config(json.path(), None, true, None).unwrap();
+        let out =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap();
         assert!(out.uci_batch.is_empty());
     }
 
@@ -397,7 +475,13 @@ mod tests {
             }"#,
         );
 
-        let out = compile_config(json.path(), Some(dir.path()), true, None).unwrap();
+        let out = compile_config(
+            json.path(),
+            Some(dir.path()),
+            SecretPolicy::RejectPlaceholders,
+            None,
+        )
+        .unwrap();
 
         assert!(
             out.uci_batch
@@ -425,7 +509,13 @@ mod tests {
         std::fs::write(dir.path().join("b.json"), r#"{"wifi_pass": "beta"}"#).unwrap();
 
         let json = write_json(r#"{ "packageManager": "opkg", "settings": {} }"#);
-        let err = compile_config(json.path(), Some(dir.path()), true, None).unwrap_err();
+        let err = compile_config(
+            json.path(),
+            Some(dir.path()),
+            SecretPolicy::RejectPlaceholders,
+            None,
+        )
+        .unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("conflicts"), "expected conflict, got: {msg}");
         assert!(msg.contains("wifi_pass"), "expected key name, got: {msg}");
@@ -447,8 +537,139 @@ mod tests {
                 }
             }"#,
         );
-        let out = compile_config(json.path(), Some(dir.path()), true, None).unwrap();
+        let out = compile_config(
+            json.path(),
+            Some(dir.path()),
+            SecretPolicy::RejectPlaceholders,
+            None,
+        )
+        .unwrap();
         assert!(out.uci_batch.contains("set wireless.radio0.key='alpha'"));
+    }
+
+    #[test]
+    fn decrypt_policy_masks_the_twin_and_keeps_plaintext_in_the_plan() {
+        // No `secrets.sops`: `Decrypt` needs no sops binary, and the directory
+        // supplies the secret.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.json"), r#"{"wifi_pass": "hunter2"}"#).unwrap();
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "wireless": { "radio0": { "_type": "wifi-iface", "key": "@wifi_pass@" } }
+                }
+            }"#,
+        );
+
+        let out =
+            compile_config(json.path(), Some(dir.path()), SecretPolicy::Decrypt, None).unwrap();
+
+        assert!(
+            out.uci_batch.contains("set wireless.radio0.key='hunter2'"),
+            "deploy plan must hold plaintext: {}",
+            out.uci_batch
+        );
+        assert_eq!(out.secrets.get("wifi_pass"), Some("hunter2"));
+
+        let masked_plan = render_uci_plan(&out.masked_root);
+        assert!(
+            masked_plan.contains("set wireless.radio0.key='<secret:wifi_pass>'"),
+            "masked plan must not leak: {masked_plan}"
+        );
+        assert!(!masked_plan.contains("hunter2"), "leaked: {masked_plan}");
+    }
+
+    #[test]
+    fn keep_placeholders_keeps_placeholders_in_the_rendered_plan() {
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "wireless": { "radio0": { "_type": "wifi-iface", "key": "@wifi_pass@" } }
+                },
+                "rawUci": [ "uci set network.wan.password='@wan_pass@'" ]
+            }"#,
+        );
+
+        let out = compile_config(json.path(), None, SecretPolicy::KeepPlaceholders, None).unwrap();
+
+        let plan = render_uci_plan(&out.masked_root);
+        assert!(
+            plan.contains("set wireless.radio0.key='@wifi_pass@'"),
+            "got: {plan}"
+        );
+        assert!(
+            plan.contains("uci set network.wan.password='@wan_pass@'"),
+            "got: {plan}"
+        );
+        assert_eq!(out.uci_batch, plan);
+    }
+
+    #[test]
+    fn reject_placeholders_errors_on_an_unresolved_placeholder() {
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "wireless": { "radio0": { "_type": "wifi-iface", "key": "@wifi_pass@" } }
+                }
+            }"#,
+        );
+        let err =
+            compile_config(json.path(), None, SecretPolicy::RejectPlaceholders, None).unwrap_err();
+        assert!(
+            format!("{err}").contains("wifi_pass"),
+            "expected placeholder rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn masked_package_commands_mask_interpolated_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("r.json"), r#"{"repo_name": "private"}"#).unwrap();
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {},
+                "packageSources": { "opkgFeeds": ["src/gz @repo_name@ https://example.com"] }
+            }"#,
+        );
+
+        let out =
+            compile_config(json.path(), Some(dir.path()), SecretPolicy::Decrypt, None).unwrap();
+
+        assert!(
+            out.package_commands
+                .contains("src/gz private https://example.com"),
+            "got: {}",
+            out.package_commands
+        );
+        assert!(
+            out.masked_package_commands
+                .contains("src/gz <secret:repo_name> https://example.com"),
+            "got: {}",
+            out.masked_package_commands
+        );
+        assert!(!out.masked_package_commands.contains("private"));
+    }
+
+    #[test]
+    fn compile_debug_never_prints_values() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.json"), r#"{"wifi_pass": "hunter2"}"#).unwrap();
+        let json = write_json(
+            r#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "wireless": { "radio0": { "_type": "wifi-iface", "key": "@wifi_pass@" } }
+                }
+            }"#,
+        );
+        let out =
+            compile_config(json.path(), Some(dir.path()), SecretPolicy::Decrypt, None).unwrap();
+        let dbg = format!("{out:?}");
+        assert!(!dbg.contains("hunter2"), "secret leaked: {dbg}");
     }
 }
 
@@ -467,7 +688,13 @@ mod snapshots {
     }
 
     fn compile_sample(name: &str, backend: PkgBackend) -> CompiledConfig {
-        compile_config(&sample(name), None, true, Some(backend)).unwrap()
+        compile_config(
+            &sample(name),
+            None,
+            SecretPolicy::RejectPlaceholders,
+            Some(backend),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -561,7 +788,7 @@ mod snapshots {
         let out = compile_config(
             &sample("packages-opkg.json"),
             None,
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(PkgBackend::Opkg),
         )
         .unwrap();
@@ -582,7 +809,7 @@ mod snapshots {
         let out = compile_config(
             &sample("packages-apk.json"),
             None,
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(PkgBackend::Apk),
         )
         .unwrap();
@@ -623,7 +850,7 @@ mod snapshots {
         let out = compile_config(
             &sample("secrets.json"),
             Some(&dir),
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(PkgBackend::Opkg),
         )
         .unwrap();

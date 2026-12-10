@@ -118,6 +118,25 @@ fn render_success_reload(reload_cmds: &str) -> String {
     format!("( sleep 1; {reload_cmds} ) >/dev/null 2>&1 &\n")
 }
 
+/// Appends `body` with xtrace off when `verbose` is on: xtrace echoes command
+/// arguments but not heredoc bodies, and the remote stderr is mirrored to the local
+/// terminal, so any stage that passes a secret as an argument runs untraced.
+fn push_guarded(script: &mut String, verbose: bool, body: &str) {
+    if body.is_empty() {
+        return;
+    }
+    if verbose {
+        script.push_str("set +x\n");
+    }
+    script.push_str(body);
+    if !body.ends_with('\n') {
+        script.push('\n');
+    }
+    if verbose {
+        script.push_str("set -x\n");
+    }
+}
+
 pub struct RenderInput<'a> {
     pub root: &'a Root,
     pub secrets: &'a SecretMap,
@@ -131,8 +150,8 @@ pub struct RenderInput<'a> {
     pub verbose: bool,
 }
 
-/// Renders the full remote script: keys, password, files, rollback hook, UCI stage,
-/// sentinel, packages, detached reload. `verbose` adds `set -x` and a per-stage banner.
+/// `verbose` adds `set -x` and a per-stage banner, and runs every secret-carrying
+/// stage between `set +x` and `set -x`.
 pub fn build_remote_script(input: &RenderInput) -> String {
     let RenderInput {
         root,
@@ -160,16 +179,24 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     };
 
     stage(&mut script, "ssh-keys");
-    script.push_str(&render_ssh_keys(&root.ssh_keys, deployer_key.as_deref()));
+    push_guarded(
+        &mut script,
+        *verbose,
+        &render_ssh_keys(&root.ssh_keys, deployer_key.as_deref()),
+    );
 
     if let Some(pwd) = secrets.get("root_password") {
         stage(&mut script, "root-password");
-        script.push_str(&render_root_password(pwd));
+        push_guarded(&mut script, *verbose, &render_root_password(pwd));
     }
 
     if let Some(files) = &root.files {
         stage(&mut script, "files");
-        script.push_str(&crate::target::file_transfer::render_file_block(files));
+        push_guarded(
+            &mut script,
+            *verbose,
+            &crate::target::file_transfer::render_file_block(files),
+        );
     }
 
     stage(&mut script, "uci");
@@ -179,16 +206,14 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     // sentinel is absent, so a mid-apply abort or SSH drop rolls back.
     let reload_cmds = reload_commands(managed_configs, service_map);
     script.push_str(&arm_watchdog(&reload_cmds, *watchdog_timeout));
-    script.push_str(uci_commands);
-    script.push('\n');
+    push_guarded(&mut script, *verbose, uci_commands);
     // UCI apply completed. Mark it so the watchdog won't revert a good config.
     // Package installs run after this point, outside watchdog protection.
     script.push_str("touch /tmp/.nuci-deploy-ok\n");
 
     if !package_commands.is_empty() {
         stage(&mut script, "packages");
-        script.push_str(package_commands);
-        script.push('\n');
+        push_guarded(&mut script, *verbose, package_commands);
     }
 
     stage(&mut script, "reload");
@@ -367,6 +392,128 @@ mod tests {
         assert!(pos("[nuci] stage: ssh-keys") < pos("[nuci] stage: files"));
         assert!(pos("[nuci] stage: files") < pos("[nuci] stage: uci"));
         assert!(pos("[nuci] stage: uci") < pos("[nuci] stage: reload"));
+    }
+
+    fn root_with_secret() -> (crate::config::models::Root, SecretMap) {
+        let json = r#"{
+            "packageManager": "opkg",
+            "settings": {},
+            "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample test"],
+            "files": [{ "path": "/usr/bin/blob", "content": { "base64": "aGVsbG8=" } }]
+        }"#;
+        let root: crate::config::models::Root = serde_json::from_str(json).expect("valid root");
+        let secrets = SecretMap::new(
+            [("root_password".to_string(), "hunter2".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        (root, secrets)
+    }
+
+    #[test]
+    fn verbose_guards_secret_stages() {
+        let (root, secrets) = root_with_secret();
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: "uci set wireless.w.key='hunter2'\nuci commit wireless\n".to_string(),
+            package_commands: "opkg install 'https://user:pw@feed/x.ipk'\n".to_string(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: std::collections::BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: true,
+        });
+        let pos = |s: &str| script.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+
+        let stages = ["ssh-keys", "root-password", "files", "uci", "packages"];
+        let banners: Vec<usize> = stages
+            .iter()
+            .map(|s| pos(&format!("[nuci] stage: {s}")))
+            .collect();
+        for (i, stage) in stages.iter().enumerate() {
+            let start = banners[i];
+            let end = banners.get(i + 1).copied().unwrap_or(script.len());
+            let region = &script[start..end];
+            let open = region
+                .find("set +x\n")
+                .unwrap_or_else(|| panic!("{stage} stage must open a trace guard: {region}"));
+            let close = region
+                .find("set -x\n")
+                .unwrap_or_else(|| panic!("{stage} stage must close its trace guard: {region}"));
+            assert!(open < close, "{stage} guard must close after it opens");
+        }
+
+        let pwd = pos("chpasswd <<'CHPWD'");
+        assert!(
+            script[..pwd].rfind("set +x\n").expect("password guard") < pwd,
+            "password stage must run untraced"
+        );
+        let pwd_end = pos("CHPWD\n");
+        assert!(
+            script[pwd_end..]
+                .find("set -x\n")
+                .expect("password guard close")
+                + pwd_end
+                < pos("[nuci] stage: files"),
+            "trace must resume before the next stage"
+        );
+
+        let uci = pos("uci set wireless.w.key='hunter2'");
+        assert!(script[..uci].rfind("set +x\n").expect("uci guard") < uci);
+
+        let base64 = pos("base64 -d");
+        assert!(script[..base64].rfind("set +x\n").expect("files guard") < base64);
+
+        let pkg = pos("opkg install");
+        assert!(script[..pkg].rfind("set +x\n").expect("packages guard") < pkg);
+    }
+
+    #[test]
+    fn quiet_emits_no_trace_control() {
+        let (root, secrets) = root_with_secret();
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: "uci set wireless.w.key='hunter2'\n".to_string(),
+            package_commands: "opkg install 'x'\n".to_string(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: std::collections::BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: false,
+        });
+        assert!(!script.contains("set +x"), "got: {script}");
+        assert!(!script.contains("set -x"), "got: {script}");
+        assert!(script.starts_with("set -e\n"), "got: {script}");
+    }
+
+    #[test]
+    fn absent_password_stage_has_no_guard() {
+        let json = r#"{
+            "packageManager": "opkg",
+            "settings": {},
+            "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample test"]
+        }"#;
+        let root: crate::config::models::Root = serde_json::from_str(json).expect("valid root");
+        let secrets = SecretMap::default();
+        let script = build_remote_script(&RenderInput {
+            root: &root,
+            secrets: &secrets,
+            uci_commands: "uci set a.b=1\n".to_string(),
+            package_commands: String::new(),
+            deployer_key: None,
+            managed_configs: vec![],
+            service_map: std::collections::BTreeMap::new(),
+            watchdog_timeout: 60,
+            verbose: true,
+        });
+        assert!(!script.contains("chpasswd"), "got: {script}");
+        assert_eq!(
+            script.matches("set +x\n").count(),
+            2,
+            "only ssh-keys and uci are guarded: {script}"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@ use common::{
     compiler_fixture, count_uci_sections, get_opkg_target, sample, with_sops_env, write_tmp_json,
 };
 use nuci::compile::pipeline::compile_config;
+use nuci::compile::secrets::SecretPolicy;
 
 /// Proves the shell-quoted payload parses back into the exact original value.
 /// Newline/tab/C0 are rejected at compile time, and an empty string is
@@ -36,7 +37,8 @@ async fn test_uci_value_roundtrip_on_real_target() {
         }
     });
     let path = write_tmp_json(json.to_string());
-    let compiled = compile_config(&path, None, true, None).expect("config must compile");
+    let compiled = compile_config(&path, None, SecretPolicy::RejectPlaceholders, None)
+        .expect("config must compile");
 
     target.sh(&format!("set -e\n{}", compiled.uci_batch));
 
@@ -83,7 +85,7 @@ async fn test_compile_roundtrip_heterogeneous_anonymous_sections() {
         nuci::compile::pipeline::compile_config(
             &compiler_fixture("uci-heterogeneous.json"),
             None,
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(nuci::config::models::PkgBackend::Opkg),
         )
         .expect("sample must compile")
@@ -121,7 +123,7 @@ async fn test_compile_roundtrip_mixed_named_and_anonymous_sections() {
         nuci::compile::pipeline::compile_config(
             &sample("uci-mixed-named-anonymous.json"),
             None,
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(nuci::config::models::PkgBackend::Opkg),
         )
         .expect("sample must compile")
@@ -193,7 +195,7 @@ async fn test_compile_roundtrip_basic_scalar_config() {
         nuci::compile::pipeline::compile_config(
             &compiler_fixture("uci-basic.json"),
             None,
-            true,
+            SecretPolicy::RejectPlaceholders,
             Some(nuci::config::models::PkgBackend::Opkg),
         )
         .expect("sample must compile")

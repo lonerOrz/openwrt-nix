@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::compile::pipeline::compile_config;
+use crate::compile::secrets::SecretPolicy;
 use crate::compile::uci::render_wipe;
 use crate::config::models::{PkgBackend, Section};
 use crate::config::uci_key::{anonymous_section_type, is_named_section_key};
@@ -61,9 +62,23 @@ pub struct DeployConfig {
     pub identity_file: Option<String>,
     pub force: bool,
     pub no_sops: bool,
+    /// Print secret plaintext instead of `<secret:name>`; read by `diff` only.
+    pub show_secrets: bool,
+    /// Reject an unresolved `@name@` placeholder; read by `diff` only, and
+    /// meaningless without `no_sops`.
+    pub require_resolved: bool,
     /// Echo captured remote stdout/stderr of deploy/diff locally.
     pub verbose: bool,
     pub watchdog_timeout: u64,
+}
+
+/// `require_resolved` is ignored unless `no_sops` is set.
+pub fn secret_policy(no_sops: bool, require_resolved: bool) -> SecretPolicy {
+    match (no_sops, require_resolved) {
+        (false, _) => SecretPolicy::Decrypt,
+        (true, true) => SecretPolicy::RejectPlaceholders,
+        (true, false) => SecretPolicy::KeepPlaceholders,
+    }
 }
 
 fn build_ssh_args(config: &DeployConfig) -> Vec<String> {
@@ -321,7 +336,18 @@ pub fn run(
     } else {
         PkgBackend::try_from(hint.declared.as_str())?
     };
-    let compiled = compile_config(json_path, secrets_dir, config.no_sops, Some(backend))?;
+    let compiled = compile_config(
+        json_path,
+        secrets_dir,
+        // Deploy never prints a plan, so `--no-sops` must not send a placeholder
+        // to the device: it rejects them instead.
+        if config.no_sops {
+            SecretPolicy::RejectPlaceholders
+        } else {
+            SecretPolicy::Decrypt
+        },
+        Some(backend),
+    )?;
 
     let managed_configs: Vec<String> = compiled.resolved_root.settings.keys().cloned().collect();
     let managed_refs: Vec<&str> = managed_configs.iter().map(|s| s.as_str()).collect();
@@ -678,6 +704,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -724,6 +752,8 @@ mod tests {
             identity_file: None,
             force: true,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -771,6 +801,8 @@ mod tests {
             identity_file: None,
             force: true,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -808,6 +840,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -845,6 +879,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -880,6 +916,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -914,6 +952,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -952,6 +992,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -991,6 +1033,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -1032,6 +1076,8 @@ mod tests {
             identity_file: None,
             force: true,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };
@@ -1093,6 +1139,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         };

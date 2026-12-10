@@ -7,6 +7,7 @@ use common::{
     opkg_json_path, with_sops_env,
 };
 use nuci::compile::pipeline::compile_config;
+use nuci::compile::secrets::SecretPolicy;
 use nuci::target::deploy::{DeployConfig, RealSsh};
 use nuci::target::diff;
 use std::fs;
@@ -74,6 +75,8 @@ async fn test_opkg_full_lifecycle() {
             identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 10,
             verbose: false,
         };
@@ -154,6 +157,8 @@ async fn test_apk_full_lifecycle() {
             identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 10,
             verbose: false,
         };
@@ -195,7 +200,8 @@ async fn test_unified_lifecycle() {
     fs::create_dir_all(&dir).unwrap();
     let boot_path = dir.join("bootstrap.json");
     fs::write(&boot_path, boot_json).unwrap();
-    let compiled = compile_config(&boot_path, None, true, None).unwrap();
+    let compiled =
+        compile_config(&boot_path, None, SecretPolicy::RejectPlaceholders, None).unwrap();
     target.sh(&format!("set -e\n{}", compiled.uci_batch));
     assert_eq!(
         target.uci_get("wireless.default_radio0.key").as_deref(),

@@ -86,6 +86,8 @@ async fn test_diff_accuracy() {
             identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 10,
             verbose: false,
         };
@@ -396,6 +398,8 @@ async fn test_deploy_invalid_uci_fails_loudly() {
         identity_file: Some(artifacts.ssh_key.to_string_lossy().into()),
         force: true,
         no_sops: false,
+        show_secrets: false,
+        require_resolved: false,
         watchdog_timeout: 10,
         verbose: false,
     };

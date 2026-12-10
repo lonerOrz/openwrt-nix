@@ -71,6 +71,16 @@ fn validate_section_options(
                 ),
             ));
         }
+        // UCI has no float type; the renderer would fail after validation passed.
+        if let Value::Number(n) = opt_val
+            && n.as_i64().is_none()
+        {
+            return Err(super::super::utils::error::ConfigError::Validation(
+                format!(
+                    "{config_name}.{section_path}.{opt_name} is {n}; UCI option values must be a string, an integer, or a boolean"
+                ),
+            ));
+        }
         if let Value::String(s) = opt_val {
             if s.is_empty() {
                 eprintln!(
@@ -80,26 +90,35 @@ fn validate_section_options(
             validate_uci_value_chars(s, &format!("{config_name}.{section_path}.{opt_name}"))?;
         }
         if let Value::Array(items) = opt_val {
-            if items.iter().any(|v| matches!(v, Value::Object(_))) {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "{config_name}.{section_path}.{opt_name} contains a nested object; UCI list values must be scalars"
-                    ),
-                ));
-            }
-            if items.iter().any(|v| matches!(v, Value::Null)) {
-                return Err(super::super::utils::error::ConfigError::Validation(
-                    format!(
-                        "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
-                    ),
-                ));
-            }
             for (i, item) in items.iter().enumerate() {
-                if let Value::String(s) = item {
-                    validate_uci_value_chars(
+                match item {
+                    Value::String(s) => validate_uci_value_chars(
                         s,
                         &format!("{config_name}.{section_path}.{opt_name}[{i}]"),
-                    )?;
+                    )?,
+                    Value::Number(n) if n.as_i64().is_some() => {}
+                    Value::Bool(_) => {}
+                    Value::Number(n) => {
+                        return Err(super::super::utils::error::ConfigError::Validation(
+                            format!(
+                                "{config_name}.{section_path}.{opt_name}[{i}] is {n}; UCI list values must be a string, an integer, or a boolean"
+                            ),
+                        ));
+                    }
+                    Value::Null => {
+                        return Err(super::super::utils::error::ConfigError::Validation(
+                            format!(
+                                "{config_name}.{section_path}.{opt_name} contains a null element; UCI list values must be scalars"
+                            ),
+                        ));
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        return Err(super::super::utils::error::ConfigError::Validation(
+                            format!(
+                                "{config_name}.{section_path}.{opt_name} contains a nested value; UCI list values must be scalars"
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -448,6 +467,51 @@ mod tests {
         assert_rejects(
             &anon_cfg("firewall", "zone", "", IndexMap::new()),
             "Invalid type",
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_numbers() {
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", Value::from(1.5))]),
+            ),
+            "network.lan.mtu is 1.5",
+        );
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", serde_json::json!([1, 2.5]))]),
+            ),
+            "network.lan.mtu[1] is 2.5",
+        );
+        assert!(
+            validate_root(&named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("mtu", Value::from(1500)), ("auto", Value::from(true))]),
+            ))
+            .is_ok()
+        );
+    }
+
+    /// The renderer would panic on a nested element.
+    #[test]
+    fn rejects_nested_list_element() {
+        assert_rejects(
+            &named_cfg(
+                "network",
+                "lan",
+                "interface",
+                opts(&[("dns", serde_json::json!(["1.1.1.1", [2, 3]]))]),
+            ),
+            "network.lan.dns contains a nested value",
         );
     }
 

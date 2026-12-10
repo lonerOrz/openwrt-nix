@@ -3,7 +3,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(default = "default_package_manager", rename = "packageManager")]
@@ -120,14 +120,14 @@ impl std::fmt::Debug for Root {
     }
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SopsConfig {
     #[serde(default)]
     pub sops: Option<SopsFiles>,
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SopsFiles {
     #[serde(default)]
@@ -159,7 +159,7 @@ impl TryFrom<&str> for PkgBackend {
 }
 
 /// Redacting Debug: feed URLs can embed HTTP basic credentials.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSources {
     /// Opkg feeds, written to `/etc/opkg/customfeeds.conf` on opkg targets.
@@ -200,7 +200,7 @@ impl PackageSources {
     }
 }
 /// Holds option values, which carry plaintext credentials after interpolation.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct SectionData {
     #[serde(rename = "_type")]
     pub section_type: String,
@@ -218,6 +218,7 @@ impl std::fmt::Debug for SectionData {
 }
 
 /// Redacting Debug: the inner options hold interpolated secret plaintext.
+#[derive(Clone)]
 pub enum Section {
     List(Vec<SectionData>),
     Named(SectionData),
@@ -260,7 +261,7 @@ impl std::fmt::Debug for Section {
 }
 
 /// Redacting Debug: `content` is the full file body and may be a secret.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub path: String,

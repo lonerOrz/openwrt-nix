@@ -67,6 +67,8 @@ mod tests {
             identity_file: None,
             force: false,
             no_sops: false,
+            show_secrets: false,
+            require_resolved: false,
             watchdog_timeout: 60,
             verbose: false,
         }

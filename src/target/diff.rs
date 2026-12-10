@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
 
 use crate::compile::pipeline::compile_config;
@@ -8,7 +9,7 @@ use crate::config::uci_key::{
     anonymous_option_key, anonymous_section_key, named_option_key, named_section_key,
 };
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
-use crate::target::deploy::SshExec;
+use crate::target::deploy::{SshExec, secret_policy};
 use crate::utils::error::ConfigError;
 
 pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
@@ -221,6 +222,26 @@ pub(crate) fn parse_uci_show(output: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The dump holds the target's current values, including a rotated secret's old
+/// plaintext.
+fn print_remote_block(
+    config: &crate::target::deploy::DeployConfig,
+    banner: &str,
+    output: &str,
+    err: &mut dyn Write,
+) {
+    if config.show_secrets {
+        let _ = writeln!(err, "{banner} --");
+        let _ = writeln!(err, "{output}");
+    } else {
+        let _ = writeln!(
+            err,
+            "{banner}: {} line(s), hidden (--show-secrets to print) --",
+            output.lines().count()
+        );
+    }
+}
+
 pub fn run(
     json_path: &Path,
     target: &str,
@@ -228,8 +249,38 @@ pub fn run(
     secrets_dir: Option<&Path>,
     ssh: &dyn SshExec,
 ) -> Result<(), ConfigError> {
-    let compiled = compile_config(json_path, secrets_dir, config.no_sops, None)?;
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
+    run_with(
+        json_path,
+        target,
+        config,
+        secrets_dir,
+        ssh,
+        &mut out,
+        &mut err,
+    )
+}
+
+pub(crate) fn run_with(
+    json_path: &Path,
+    target: &str,
+    config: &crate::target::deploy::DeployConfig,
+    secrets_dir: Option<&Path>,
+    ssh: &dyn SshExec,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), ConfigError> {
+    let compiled = compile_config(
+        json_path,
+        secrets_dir,
+        secret_policy(config.no_sops, config.require_resolved),
+        None,
+    )?;
+    // Comparison must use plaintext: a rotated secret changes the value, and a
+    // masked comparison would report every secret as unchanged.
     let desired = extract_desired_map(&compiled.resolved_root.settings);
+    let masked_desired = extract_desired_map(&compiled.masked_root.settings);
 
     let managed: Vec<&str> = compiled
         .resolved_root
@@ -239,16 +290,18 @@ pub fn run(
         .collect();
 
     if managed.is_empty() {
-        println!("No settings defined in config.");
+        let _ = writeln!(out, "No settings defined in config.");
         return Ok(());
     }
 
     let uci_cmd = build_discovery_command(&managed);
-    eprintln!("Fetching current configuration & services from {target} (read-only)...");
+    let _ = writeln!(
+        err,
+        "Fetching current configuration & services from {target} (read-only)..."
+    );
     let remote_output = ssh.exec(target, &uci_cmd, None, config)?;
     if config.verbose {
-        eprintln!("-- remote uci output --");
-        eprintln!("{remote_output}");
+        print_remote_block(config, "-- remote uci output", &remote_output, err);
     }
 
     let mut parts = remote_output.splitn(2, SERVICE_SEPARATOR);
@@ -268,7 +321,7 @@ pub fn run(
         match resolve_backend(declared_pm, discovered) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("Warning: {e}");
+                let _ = writeln!(err, "Warning: {e}");
                 discovered
             }
         }
@@ -279,8 +332,7 @@ pub fn run(
     let state_cmd = build_state_command(&packages, backend)?;
     let state_output = ssh.exec(target, &state_cmd, None, config)?;
     if config.verbose {
-        eprintln!("-- remote state output --");
-        eprintln!("{state_output}");
+        print_remote_block(config, "-- remote state output", &state_output, err);
     }
     let state_blocks: Vec<&str> = state_output.split(STATE_SEPARATOR).collect();
     let pkg_state = parse_package_state(state_blocks.first().copied().unwrap_or(""));
@@ -299,69 +351,117 @@ pub fn run(
         .unwrap_or_default();
 
     let all_keys: BTreeSet<&String> = remote.keys().chain(desired.keys()).collect();
+    // A changed masked value marks the key secret-bearing; a plain value that
+    // contains a secret substring is over-masked, which errs safe.
+    let secret_bearing: BTreeSet<&str> = desired
+        .iter()
+        .filter(|(key, value)| masked_desired.get(*key) != Some(*value))
+        .map(|(key, _)| key.as_str())
+        .collect();
 
     let (mut adds, mut dels, mut mods, mut same) = (0u32, 0u32, 0u32, 0u32);
     let mut affected = BTreeSet::new();
 
-    println!("\n\x1b[1;36m=== Configuration Diff ({target}) ===\x1b[0m\n");
+    let _ = writeln!(
+        out,
+        "\n\x1b[1;36m=== Configuration Diff ({target}) ===\x1b[0m\n"
+    );
+    if !config.show_secrets && !secret_bearing.is_empty() {
+        let _ = writeln!(
+            out,
+            "\x1b[90mSecret values are masked as <secret:name>; pass --show-secrets to print plaintext.\x1b[0m"
+        );
+    }
 
     for key in all_keys {
+        let carries_secret = secret_bearing.contains(key.as_str());
         match (remote.get(key), desired.get(key)) {
             (None, Some(d)) => {
-                println!("\x1b[32m+ {key}={}\x1b[0m", show_val(d));
+                let shown = if config.show_secrets {
+                    d.as_str()
+                } else {
+                    // Identically-shaped roots, so the key is always present; never print `d`.
+                    masked_desired
+                        .get(key)
+                        .map_or("(value hidden)", |s| s.as_str())
+                };
+                let _ = writeln!(out, "\x1b[32m+ {key}={}\x1b[0m", show_val(shown));
                 adds += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
                 }
             }
             (Some(r), None) => {
-                println!("\x1b[31m- {key}={}\x1b[0m", show_val(r));
+                let _ = writeln!(out, "\x1b[31m- {key}={}\x1b[0m", show_val(r));
                 dels += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
                 }
             }
             (Some(r), Some(d)) if r != d => {
-                println!("\x1b[31m- {key}={}\x1b[0m", show_val(r));
-                println!("\x1b[32m+ {key}={}\x1b[0m", show_val(d));
+                // A hidden rotated secret is still a change.
                 mods += 1;
                 if let Some(cfg) = key.split('.').next() {
                     affected.insert(cfg.to_string());
+                }
+                if carries_secret && !config.show_secrets {
+                    // A rotated secret's old value is no longer in the map.
+                    let masked = masked_desired
+                        .get(key)
+                        .map_or("(value hidden)", |s| s.as_str());
+                    let _ = writeln!(
+                        out,
+                        "\x1b[33m~ {key}={} (changed; previous value hidden)\x1b[0m",
+                        show_val(masked)
+                    );
+                } else {
+                    let _ = writeln!(out, "\x1b[31m- {key}={}\x1b[0m", show_val(r));
+                    let _ = writeln!(out, "\x1b[32m+ {key}={}\x1b[0m", show_val(d));
                 }
             }
             _ => same += 1,
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n\x1b[1mSummary:\x1b[0m \x1b[32m{adds} to add\x1b[0m, \x1b[31m{dels} to remove\x1b[0m, \x1b[33m{mods} to change\x1b[0m, {same} unchanged."
     );
 
     if !affected.is_empty() {
-        println!("\n\x1b[1;33mAffected services (auto-discovered):\x1b[0m");
+        let _ = writeln!(
+            out,
+            "\n\x1b[1;33mAffected services (auto-discovered):\x1b[0m"
+        );
         for cfg in &affected {
             match service_map.get(cfg) {
-                Some(cmd) => println!("  {cfg} \u{2192} {cmd}"),
-                None => println!("  {cfg} \u{2192} /etc/init.d/{cfg} reload"),
+                Some(cmd) => {
+                    let _ = writeln!(out, "  {cfg} \u{2192} {cmd}");
+                }
+                None => {
+                    let _ = writeln!(out, "  {cfg} \u{2192} /etc/init.d/{cfg} reload");
+                }
             }
         }
     }
 
+    // Secret interpolation never touches `packages`, so this section needs no masking.
     if let Some(packages) = &compiled.resolved_root.packages
         && !packages.is_empty()
     {
-        println!("\n\x1b[1;35m[Packages]\x1b[0m");
+        let _ = writeln!(out, "\n\x1b[1;35m[Packages]\x1b[0m");
         for spec in packages {
             let action = PackageAction::parse(spec)?;
             let name = action.name();
             let is_installed = pkg_state.get(name).copied().unwrap_or(false);
 
-            match (action.is_remove(), is_installed) {
-                (true, true) => println!("  \x1b[31m- {name}  (To Remove)\x1b[0m"),
-                (true, false) => println!("  \x1b[90m{name}  (Already Absent)\x1b[0m"),
-                (false, true) => println!("  \x1b[90m{spec}  (Installed)\x1b[0m"),
-                (false, false) => println!("  \x1b[32m+ {spec}  (To Install)\x1b[0m"),
-            }
+            let line = match (action.is_remove(), is_installed) {
+                (true, true) => format!("  \x1b[31m- {name}  (To Remove)\x1b[0m"),
+                (true, false) => format!("  \x1b[90m{name}  (Already Absent)\x1b[0m"),
+                (false, true) => format!("  \x1b[90m{spec}  (Installed)\x1b[0m"),
+                (false, false) => format!("  \x1b[32m+ {spec}  (To Install)\x1b[0m"),
+            };
+            let _ = writeln!(out, "{line}");
         }
     }
 
@@ -380,14 +480,20 @@ pub fn run(
             .iter()
             .filter(|k| !remote_keys.contains(k.as_str()))
             .collect();
-        println!("\n\x1b[1;35m[SSH Keys] ({} desired)\x1b[0m", ssh_keys.len());
+        let _ = writeln!(
+            out,
+            "\n\x1b[1;35m[SSH Keys] ({} desired)\x1b[0m",
+            ssh_keys.len()
+        );
         if missing.is_empty() {
-            println!(
+            let _ = writeln!(
+                out,
                 "  \x1b[90mAll {} key(s) already synced\x1b[0m",
                 ssh_keys.len()
             );
         } else {
-            println!(
+            let _ = writeln!(
+                out,
                 "  \x1b[32m+ {}/{} key(s) to deploy\x1b[0m",
                 missing.len(),
                 ssh_keys.len()
@@ -396,11 +502,17 @@ pub fn run(
     }
 
     if compiled.secrets.contains_key("root_password") {
-        println!("\n\x1b[1;35m[Root Password]\x1b[0m");
+        let _ = writeln!(out, "\n\x1b[1;35m[Root Password]\x1b[0m");
         if remote_shadow.is_empty() {
-            println!("  \x1b[32mWill be set (target has no root password)\x1b[0m");
+            let _ = writeln!(
+                out,
+                "  \x1b[32mWill be set (target has no root password)\x1b[0m"
+            );
         } else {
-            println!("  \x1b[90mManaged (target root password already set)\x1b[0m");
+            let _ = writeln!(
+                out,
+                "  \x1b[90mManaged (target root password already set)\x1b[0m"
+            );
         }
     }
 
@@ -410,6 +522,243 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::deploy::DeployConfig;
+
+    struct DiffSsh {
+        uci_show: String,
+    }
+
+    impl SshExec for DiffSsh {
+        fn exec(
+            &self,
+            _target: &str,
+            cmd: &str,
+            _stdin_data: Option<&[u8]>,
+            _config: &DeployConfig,
+        ) -> Result<String, ConfigError> {
+            if cmd.contains("command -v apk") {
+                return Ok("opkg\n".into());
+            }
+            if cmd.contains("uci -q show") {
+                return Ok(format!("{}\n{}", self.uci_show, SERVICE_SEPARATOR));
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn wifi_config(key: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            format!(
+                r#"{{"packageManager":"opkg","settings":{{"wireless":{{"default_radio0":{{"_type":"wifi-iface","key":"{key}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn secrets_dir(wifi_pass: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("secrets.json"),
+            format!(r#"{{"wifi_pass":"{wifi_pass}"}}"#),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn diff_config(show_secrets: bool, verbose: bool) -> DeployConfig {
+        DeployConfig {
+            port: 22,
+            identity_file: None,
+            force: false,
+            no_sops: false,
+            show_secrets,
+            require_resolved: false,
+            verbose,
+            watchdog_timeout: 60,
+        }
+    }
+
+    fn run_diff(
+        config_dir: &tempfile::TempDir,
+        secrets: &tempfile::TempDir,
+        remote_key: &str,
+        config: &DeployConfig,
+    ) -> (String, String) {
+        let ssh = DiffSsh {
+            uci_show: format!("wireless.default_radio0.key='{remote_key}'"),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        run_with(
+            &config_dir.path().join("config.json"),
+            "root@target",
+            config,
+            Some(secrets.path()),
+            &ssh,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn rotated_secret_prints_neither_plaintext_and_counts_one_change() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(false, false),
+        );
+        let report = format!("{out}{err}");
+
+        assert!(
+            report.contains(
+                "~ wireless.default_radio0.key=<secret:wifi_pass> (changed; previous value hidden)"
+            ),
+            "rotated secret must print one masked line, got:\n{report}"
+        );
+        assert!(
+            !report.contains("old-plaintext-key"),
+            "the remote (previous) plaintext must never be printed:\n{report}"
+        );
+        assert!(
+            !report.contains("new-plaintext-key"),
+            "the desired plaintext must never be printed:\n{report}"
+        );
+        assert!(
+            out.contains("1 to change"),
+            "a rotated secret must count as one modification:\n{out}"
+        );
+        assert!(
+            out.contains("--show-secrets"),
+            "the masked header must point at --show-secrets:\n{out}"
+        );
+    }
+
+    #[test]
+    fn show_secrets_prints_both_values() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+        let (out, _) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(true, false),
+        );
+
+        assert!(out.contains("old-plaintext-key"), "{out}");
+        assert!(out.contains("new-plaintext-key"), "{out}");
+        assert!(!out.contains("<secret:wifi_pass>"), "{out}");
+    }
+
+    #[test]
+    fn verbose_remote_dump_is_hidden_unless_show_secrets() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("new-plaintext-key");
+
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(false, true),
+        );
+        let report = format!("{out}{err}");
+        assert!(
+            !report.contains("old-plaintext-key") && !report.contains("new-plaintext-key"),
+            "the verbose remote dump must not leak a rotated secret:\n{report}"
+        );
+        assert!(
+            err.contains("hidden (--show-secrets to print)"),
+            "the hidden dump must still be announced:\n{err}"
+        );
+
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "old-plaintext-key",
+            &diff_config(true, true),
+        );
+        let report = format!("{out}{err}");
+        assert!(report.contains("old-plaintext-key"), "{report}");
+        assert!(report.contains("new-plaintext-key"), "{report}");
+    }
+
+    #[test]
+    fn unchanged_secret_is_counted_and_printed_as_unchanged() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let secrets = secrets_dir("same-plaintext-key");
+        let (out, err) = run_diff(
+            &config_dir,
+            &secrets,
+            "same-plaintext-key",
+            &diff_config(false, false),
+        );
+        let report = format!("{out}{err}");
+
+        assert!(!report.contains("same-plaintext-key"), "{report}");
+        assert!(out.contains("0 to change"), "{out}");
+        assert!(out.contains("1 unchanged"), "{out}");
+    }
+
+    #[test]
+    fn non_secret_change_keeps_todays_output() {
+        let config_dir = wifi_config("plain-key");
+        let secrets = secrets_dir("unreferenced");
+        let (out, _) = run_diff(
+            &config_dir,
+            &secrets,
+            "other-key",
+            &diff_config(false, false),
+        );
+
+        assert!(
+            out.contains("- wireless.default_radio0.key=other-key"),
+            "{out}"
+        );
+        assert!(
+            out.contains("+ wireless.default_radio0.key=plain-key"),
+            "{out}"
+        );
+        assert!(out.contains("1 to change"), "{out}");
+    }
+
+    #[test]
+    fn no_sops_keeps_placeholder_in_comparison() {
+        let config_dir = wifi_config("@wifi_pass@");
+        let ssh = DiffSsh {
+            uci_show: "wireless.default_radio0.key='@wifi_pass@'".into(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let config = DeployConfig {
+            no_sops: true,
+            ..diff_config(false, false)
+        };
+        run_with(
+            &config_dir.path().join("config.json"),
+            "root@target",
+            &config,
+            None,
+            &ssh,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("0 to change"), "{out}");
+        assert!(out.contains("1 unchanged"), "{out}");
+    }
+
     #[test]
 
     fn extract_desired_map_indexes_anonymous_sections_per_type() {

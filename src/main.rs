@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use nuci::compile::pipeline::compile_config;
+use nuci::compile::pipeline::{compile_config, render_uci_plan};
+use nuci::compile::secrets::SecretPolicy;
+use nuci::target::deploy::secret_policy;
 use nuci::target::{deploy, diff};
 
 #[derive(Parser)]
@@ -22,8 +24,24 @@ enum Command {
         json: PathBuf,
         #[arg(short, long, help = "Directory of per-key SOPS-encrypted secret files")]
         secrets_dir: Option<PathBuf>,
-        #[arg(long, help = "Skip SOPS decryption (compile without secrets)")]
+        #[arg(
+            long,
+            overrides_with = "no_sops",
+            help = "Skip SOPS decryption (compile without secrets)"
+        )]
         no_sops: bool,
+        #[arg(
+            long,
+            overrides_with = "show_secrets",
+            help = "Print secret plaintext instead of <secret:name>"
+        )]
+        show_secrets: bool,
+        #[arg(
+            long,
+            overrides_with = "require_resolved",
+            help = "Fail if a @name@ placeholder is unresolved (only meaningful with --no-sops)"
+        )]
+        require_resolved: bool,
         #[arg(long, help = "Also emit package-management commands in the plan")]
         with_packages: bool,
     },
@@ -96,8 +114,20 @@ enum Command {
         identity: Option<PathBuf>,
         #[arg(short, long, help = "Directory of per-key SOPS-encrypted secret files")]
         secrets_dir: Option<PathBuf>,
-        #[arg(long, help = "Skip SOPS decryption")]
+        #[arg(long, overrides_with = "no_sops", help = "Skip SOPS decryption")]
         no_sops: bool,
+        #[arg(
+            long,
+            overrides_with = "show_secrets",
+            help = "Print secret plaintext instead of <secret:name>"
+        )]
+        show_secrets: bool,
+        #[arg(
+            long,
+            overrides_with = "require_resolved",
+            help = "Fail if a @name@ placeholder is unresolved (only meaningful with --no-sops)"
+        )]
+        require_resolved: bool,
         #[arg(
             short,
             long,
@@ -116,9 +146,17 @@ fn main() {
             json,
             secrets_dir,
             no_sops,
+            show_secrets,
+            require_resolved,
             with_packages,
         }) => {
-            run_compile(&json, secrets_dir.as_deref(), no_sops, with_packages);
+            run_compile(
+                &json,
+                secrets_dir.as_deref(),
+                secret_policy(no_sops, require_resolved),
+                show_secrets,
+                with_packages,
+            );
         }
         Some(Command::Deploy {
             json,
@@ -136,6 +174,8 @@ fn main() {
                 identity_file: identity.map(|p| p.to_string_lossy().into_owned()),
                 force,
                 no_sops,
+                show_secrets: false,
+                require_resolved: false,
                 watchdog_timeout,
                 verbose,
             };
@@ -157,6 +197,8 @@ fn main() {
             identity,
             secrets_dir,
             no_sops,
+            show_secrets,
+            require_resolved,
             verbose,
         }) => {
             let config = deploy::DeployConfig {
@@ -164,6 +206,8 @@ fn main() {
                 identity_file: identity.map(|p| p.to_string_lossy().into_owned()),
                 force: false,
                 no_sops,
+                show_secrets,
+                require_resolved,
                 watchdog_timeout: 60,
                 verbose,
             };
@@ -187,17 +231,31 @@ fn main() {
     }
 }
 
-fn run_compile(json_path: &Path, secrets_dir: Option<&Path>, skip_sops: bool, with_packages: bool) {
-    match compile_config(json_path, secrets_dir, skip_sops, None) {
+fn run_compile(
+    json_path: &Path,
+    secrets_dir: Option<&Path>,
+    policy: SecretPolicy,
+    show_secrets: bool,
+    with_packages: bool,
+) {
+    match compile_config(json_path, secrets_dir, policy, None) {
         Ok(compiled) => {
             // `99-nuci-bootstrap` runs this output verbatim at first boot, and
             // package-manager commands there would fail (the imagebuilder bakes
             // packages into the image), so `--with-packages` is opt-in.
-            print!("{}", compiled.uci_batch);
-            if with_packages && !compiled.package_commands.is_empty() {
+            let masked_plan;
+            let (plan, packages) = if show_secrets {
+                (compiled.uci_batch.as_str(), &compiled.package_commands)
+            } else {
+                // Render the twin rather than redacting the plaintext plan: redaction
+                // would also mask coincidental substrings in unrelated values.
+                masked_plan = render_uci_plan(&compiled.masked_root);
+                (masked_plan.as_str(), &compiled.masked_package_commands)
+            };
+            print!("{plan}");
+            if with_packages && !packages.is_empty() {
                 println!(
-                    "\n# Package-manager operations (run after UCI apply-done sentinel)\n{}",
-                    compiled.package_commands
+                    "\n# Package-manager operations (run after UCI apply-done sentinel)\n{packages}"
                 );
             }
         }
