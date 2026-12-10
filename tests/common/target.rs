@@ -3,7 +3,7 @@ use super::session::{
 };
 use nuci::target::deploy::{self, DeployConfig, RealSsh};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use testcontainers::ImageExt;
@@ -43,16 +43,15 @@ impl Target {
             }
         }
 
-        let image_name = match role {
-            "opkg" => "openwrt-test-opkg-env",
-            "apk" => "openwrt-test-apk-env",
-            "agent" => "openwrt-agent-test-env",
-            _ => panic!("unknown role: {role}"),
-        };
+        let image = super::images::for_role(role).unwrap_or_else(|| panic!("unknown role: {role}"));
 
-        if !ensure_image(&engine, image_name, role) {
-            panic!("FATAL: Failed to build or inspect container image '{image_name}' via {engine}");
+        if !super::images::ensure(image) {
+            panic!(
+                "FATAL: image '{}' is missing or stale after a rebuild attempt via {engine}",
+                image.name
+            );
         }
+        let image_name = image.name;
 
         let name = format!("nuci-{role}-{}", uuid::Uuid::new_v4());
         let image = testcontainers::GenericImage::new(image_name, "latest")
@@ -128,32 +127,6 @@ impl Target {
 
     pub fn uci_exists(&self, path: &str) -> bool {
         self.sh_ok(&format!("uci get {path}"))
-    }
-
-    #[allow(dead_code)]
-    pub fn ssh_cmd(&self, cmd: &str) -> String {
-        let output = Command::new("ssh")
-            .args([
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "LogLevel=ERROR",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-p",
-                &self.port.to_string(),
-                "-i",
-                ssh_key_path().to_str().unwrap(),
-                &format!("root@{}", self.host),
-                cmd,
-            ])
-            .output()
-            .expect("failed to run ssh");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     pub fn ssh_ok(&self, cmd: &str) -> bool {
@@ -267,38 +240,6 @@ fn restore_reload_config(target: &Target) {
         "cat > /sbin/reload_config <<'EOF'\n{}\nEOF\nchmod +x /sbin/reload_config",
         RELOAD_CONFIG_ORIGINAL
     ));
-}
-
-fn ensure_image(engine: &str, image_name: &str, role: &str) -> bool {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exists = Command::new(engine)
-        .args(["image", "inspect", image_name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if exists {
-        return true;
-    }
-
-    let containerfile = match role {
-        "opkg" => "tests/integration/containerfiles/Containerfile.opkg",
-        "apk" => "tests/integration/containerfiles/Containerfile.apk",
-        "agent" => "tests/integration/containerfiles/Containerfile.agent-test",
-        _ => return false,
-    };
-    Command::new(engine)
-        .args([
-            "build",
-            "-q",
-            "-t",
-            image_name,
-            "-f",
-            manifest_dir.join(containerfile).to_str().unwrap(),
-            manifest_dir.to_str().unwrap(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 async fn inject_ssh_key(engine: &str, name: &str, ssh_key: &Path) {

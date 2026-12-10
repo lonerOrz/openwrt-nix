@@ -13,6 +13,48 @@ let
   # A path with a space and a shell metacharacter: both must survive as one
   # quoted argument, never as shell syntax.
   hostileIdentity = (uci.writeUci ./fixtures/runtime-flags-hostile.nix).command;
+  # Module-level guards. `writeUci` returns derivations, so a throw surfaces at
+  # instantiation, not when the path is forced; evaluate the module directly.
+  lib = pkgs.lib;
+  uciOption =
+    configuration:
+    (lib.evalModules {
+      modules = [
+        { _module.args = { inherit pkgs; }; }
+        ../../nix/module-options.nix
+        { uci = configuration; }
+      ];
+    }).config.uci;
+  # Each guard must reject; a success means the guard was lost.
+  mismatchOpkg = builtins.tryEval (
+    (uciOption {
+      packageManager = "opkg";
+      packageSources.apkRepositories = [ "https://example.invalid/a" ];
+    }).packageManager
+  );
+  mismatchApk = builtins.tryEval (
+    (uciOption {
+      packageManager = "apk";
+      packageSources.opkgFeeds = [ "src/gz x https://example.invalid/b" ];
+    }).packageManager
+  );
+  bothFileBodies = builtins.tryEval (
+    (uciOption {
+      files = [
+        {
+          path = "/etc/ambiguous";
+          content = "text";
+          base64 = "dGV4dA==";
+        }
+      ];
+    }).files
+  );
+  # A valid config still evaluates, so the guards do not reject legal input.
+  hyphenConfig = builtins.tryEval (
+    (uciOption {
+      settings."my-config" = { };
+    }).settings
+  );
 in
 pkgs.runCommand "nuci-nix-tests" { } ''
   script=${withFlags}
@@ -46,6 +88,17 @@ pkgs.runCommand "nuci-nix-tests" { } ''
       echo "$flag injected although unset"; exit 1
     fi
   done
+
+  [ "${builtins.toJSON mismatchOpkg.success}" = "false" ] \
+    || { echo "opkg + apkRepositories was accepted"; exit 1; }
+  [ "${builtins.toJSON mismatchApk.success}" = "false" ] \
+    || { echo "apk + opkgFeeds was accepted"; exit 1; }
+  [ "${builtins.toJSON bothFileBodies.success}" = "false" ] \
+    || { echo "files with both content and base64 was accepted"; exit 1; }
+
+  # A valid config still evaluates, so the guards do not reject legal input.
+  [ "${builtins.toJSON hyphenConfig.success}" = "true" ] \
+    || { echo "hyphenated config name was rejected"; exit 1; }
 
   touch $out
 ''

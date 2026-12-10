@@ -51,6 +51,6 @@
     "uci commit nuci_test"
   ];
   uci.sshKeys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEGPJpRJiBIHwzjGVJxKYGO8nCrhAbHnqHox3X+qkRM8 openwrt-test"
+    "ssh-ed25519 @pubkey@ openwrt-test"
   ];
 }

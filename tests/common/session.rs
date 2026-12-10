@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// Placeholder standing in for the throwaway key in the integration configs.
+/// Substitution is asserted so an inline key can never reach the device.
+const PUBKEY_PLACEHOLDER: &str = "ssh-ed25519 @pubkey@ openwrt-test";
+
 // A /tmp sandbox keeps the Git working tree clean and isolates parallel sessions.
 pub struct SessionArtifacts {
-    #[allow(dead_code)]
     pub session_dir: PathBuf,
 
     pub ssh_key: PathBuf,
@@ -225,10 +228,13 @@ fn prepare_nix_file(
         )
     });
 
-    let updated = content.replace(
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEGPJpRJiBIHwzjGVJxKYGO8nCrhAbHnqHox3X+qkRM8 openwrt-test",
-        pub_key.trim(),
+    assert!(
+        content.contains(PUBKEY_PLACEHOLDER),
+        "{} must carry the {} placeholder; an inline key would be deployed verbatim",
+        dest_path.display(),
+        PUBKEY_PLACEHOLDER
     );
+    let updated = content.replace(PUBKEY_PLACEHOLDER, pub_key.trim());
     let updated = updated.replace("./secrets.enc.json", encrypted_secrets.to_str().unwrap());
     let updated = if !updated.contains("nuci_test.marker") {
         updated.replace(
@@ -274,6 +280,21 @@ fn eval_nix_json(manifest_dir: &Path, nix_file_path: &Path) -> PathBuf {
 
 pub fn sops_key_file() -> PathBuf {
     get_session_artifacts().sops_key_dir.join("keys.txt")
+}
+
+/// Runs `f` with `SOPS_AGE_KEY_FILE` pointing at this session's generated key.
+///
+/// `set_var` is thread-unsafe; the harness only ever writes this one
+/// deterministic key path, so no reader can observe a torn value.
+pub fn with_sops_env<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _artifacts = get_session_artifacts();
+    unsafe {
+        std::env::set_var("SOPS_AGE_KEY_FILE", sops_key_file().to_str().unwrap());
+    }
+    f()
 }
 
 /// A fresh container per test: with a shared one, a detached reload from an

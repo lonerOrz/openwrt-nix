@@ -452,9 +452,9 @@ mod tests {
     }
 }
 
-/// Compile-output baselines pinning the emitted shape for `tests/samples/`.
-/// They catch accidental changes; the in-container round-trip tests prove
-/// correctness.
+/// Compile-output baselines pinning the emitted shape for
+/// `src/compile/testdata/`. They catch accidental changes; the in-container
+/// round-trip tests prove correctness.
 #[cfg(test)]
 mod snapshots {
     use super::*;
@@ -462,8 +462,7 @@ mod snapshots {
 
     fn sample(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("samples")
+            .join("src/compile/testdata")
             .join(name)
     }
 
