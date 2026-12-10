@@ -14,8 +14,8 @@ use crate::utils::error::ConfigError;
 pub(crate) const SERVICE_SEPARATOR: &str = "===NUCI_SERVICES===";
 pub(crate) const STATE_SEPARATOR: &str = "===NUCI_STATE===";
 
-// OpenWrt procd limitation: no central inverse mapping from config to owning service exists.
-// The config_load grep heuristic is the community standard fallback; no official API exists to do better.
+// OpenWrt/procd has no inverse mapping from config to owning service, so the
+// `config_load` grep heuristic is the only available fallback.
 pub(crate) fn build_discovery_command(managed: &[&str]) -> String {
     format!(
         "for c in {configs}; do uci -q show \"$c\" 2>/dev/null; done; \
@@ -99,9 +99,13 @@ pub(crate) fn parse_services(output: &str) -> BTreeMap<String, String> {
 pub(crate) fn extract_desired_map(
     configs: &indexmap::IndexMap<String, indexmap::IndexMap<String, Section>>,
 ) -> BTreeMap<String, String> {
+    use crate::config::uci_layout::SectionIndex;
+
     let mut map = BTreeMap::new();
 
     for (config_name, sections) in configs {
+        // Same shared index as the generator, so remote keys stay aligned.
+        let mut index = SectionIndex::new();
         for (section_name, section) in sections {
             match section {
                 Section::Named(section) => {
@@ -109,6 +113,7 @@ pub(crate) fn extract_desired_map(
                         named_section_key(config_name, section_name),
                         section.section_type.clone(),
                     );
+                    index.place_named(&section.section_type);
                     for (opt, val) in &section.options {
                         if let Some(s) = val_str(val) {
                             map.insert(named_option_key(config_name, section_name, opt), s);
@@ -116,18 +121,10 @@ pub(crate) fn extract_desired_map(
                     }
                 }
                 Section::List(arr) => {
-                    // Anonymous sections are indexed per-type in UCI
-                    // (`@rule[0]`, `@rule[1]`), not by global array position.
-                    // The renderer (compile/uci.rs) uses the same per-type
-                    // counter, so this must match or remote/diff key alignment
-                    // breaks.
-                    let mut type_index: std::collections::HashMap<&str, usize> =
-                        std::collections::HashMap::new();
                     for item in arr.iter() {
-                        let ty = &item.section_type;
-                        let idx = *type_index.entry(ty.as_str()).or_insert(0);
-                        *type_index.get_mut(ty.as_str()).unwrap() = idx + 1;
-                        map.insert(anonymous_section_key(config_name, ty, idx), ty.clone());
+                        let ty = item.section_type.as_str();
+                        let idx = index.place_anonymous(ty);
+                        map.insert(anonymous_section_key(config_name, ty, idx), ty.to_string());
                         for (opt, val) in &item.options {
                             if let Some(s) = val_str(val) {
                                 map.insert(anonymous_option_key(config_name, ty, idx, opt), s);
@@ -141,8 +138,8 @@ pub(crate) fn extract_desired_map(
     map
 }
 
-// Algorithmic decision: \u{1f} (Unit Separator) cannot appear in any UCI value,
-// so it safely delimits list elements without any escaping ambiguity.
+// \u{1f} (Unit Separator) cannot occur in a UCI value, so it delimits list
+// elements without escaping.
 const LIST_SEP: &str = "\u{1f}";
 
 fn val_str(val: &serde_json::Value) -> Option<String> {
@@ -261,8 +258,8 @@ pub fn run(
     let remote = parse_uci_show(uci_output);
     let service_map = parse_services(services_output);
 
-    // Runtime capability discovery: the package manager actually on the target wins.
-    // Only probe when packages are declared; otherwise the declared field is sufficient.
+    // The target's package manager wins; probe only when packages are declared,
+    // since the declared field suffices otherwise.
     let declared_pm = &compiled.resolved_root.package_manager;
     let has_packages = compiled.resolved_root.packages.is_some()
         || compiled.resolved_root.package_sources.is_some();
@@ -419,10 +416,8 @@ mod tests {
         use crate::config::models::{Section, SectionData};
         use indexmap::IndexMap;
         use serde_json::Value;
-        // Heterogeneous list: rule, redirect, rule. Per-type indexing yields
-        // @rule[0], @redirect[0], @rule[1] — NOT @rule[2]. A regression to a
-        // global enumerate() misaligns with the per-type UCI show output and
-        // breaks diff/deploy key matching.
+        // Per-type indexing yields @rule[0], @redirect[0], @rule[1]; a global
+        // enumerate() would produce @rule[2] and misalign with `uci show`.
         let mut sections = IndexMap::new();
         sections.insert(
             "firewall".into(),
@@ -461,6 +456,36 @@ mod tests {
             map.get("firewall.@redirect[0].dest"),
             Some(&"lan".to_string())
         );
+    }
+
+    #[test]
+    fn extract_desired_map_named_section_shifts_anonymous_index() {
+        use crate::config::models::{Section, SectionData};
+        use indexmap::IndexMap;
+        use serde_json::Value;
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "docker".into(),
+            Section::Named(SectionData {
+                section_type: "zone".into(),
+                options: IndexMap::from([("name".into(), Value::String("docker".into()))]),
+            }),
+        );
+        sections.insert(
+            "zone".into(),
+            Section::List(vec![SectionData {
+                section_type: "zone".into(),
+                options: IndexMap::from([("name".into(), Value::String("lan".into()))]),
+            }]),
+        );
+        let mut configs = IndexMap::new();
+        configs.insert("firewall".into(), sections);
+
+        let map = extract_desired_map(&configs);
+        assert_eq!(map.get("firewall.docker"), Some(&"zone".to_string()));
+        assert_eq!(map.get("firewall.docker.name"), Some(&"docker".to_string()));
+        assert_eq!(map.get("firewall.@zone[1].name"), Some(&"lan".to_string()));
+        assert!(!map.contains_key("firewall.@zone[0]"));
     }
 
     #[test]

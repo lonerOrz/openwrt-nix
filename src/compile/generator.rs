@@ -71,8 +71,6 @@ impl PkgBackend {
         }
     }
 
-    /// Install from the staged `/tmp/<file>`, verify registration, then clean up.
-    ///
     /// `--allow-untrusted` is correct for unsigned local apk packages only. The
     /// post-install check catches a silent non-registering install.
     pub(crate) fn local_install_block(&self, pkg_name: &str, remote: &RemotePath) -> String {
@@ -118,7 +116,6 @@ impl PkgBackend {
     }
 }
 
-/// `opkgFeeds` is valid only on opkg, `apkRepositories` only on apk.
 fn resolve_feeds(
     backend: PkgBackend,
     sources: &PackageSources,
@@ -151,14 +148,6 @@ fn resolve_feeds(
     }
 }
 
-/// Legacy entry point retained for callers and tests. This now delegates to the
-/// structured UCI model in `crate::compile::uci`, producing byte-identical
-/// output. The structured types are the supported interface going forward; this
-/// wrapper exists only to avoid churning every caller.
-///
-/// Each UCI op is emitted as its own `uci <verb>` line (not a batch heredoc) so
-/// a deploy script under `set -e` aborts at the first failing command — `uci
-/// batch` can swallow an inner failure and still exit 0.
 pub(crate) fn serialize_uci(
     writer: &mut String,
     configs: &IndexMap<String, IndexMap<String, Section>>,
@@ -172,10 +161,8 @@ pub(crate) fn serialize_package_management(
     sources: Option<&PackageSources>,
     packages: Option<&[String]>,
 ) -> Result<(), ConfigError> {
-    // Configure package feeds BEFORE install/remove so the manager can resolve
-    // the configured repositories. The apk/opkg test images clear their default
-    // distfeeds, so a configured feed must be on disk before `apk add`/`opkg
-    // install` runs — otherwise the fetch fails with no repositories configured.
+    // Feeds must be on disk before install/remove: the apk/opkg images clear
+    // their default distfeeds, so `apk add`/`opkg install` would find none.
     let mut wrote_feeds = false;
     if let Some(src_val) = sources
         && let Some(feeds) = resolve_feeds(backend, src_val)?
@@ -186,8 +173,7 @@ pub(crate) fn serialize_package_management(
     }
 
     if wrote_feeds {
-        // Refresh the index after custom feeds/repos are written, so local
-        // packages depending on feed-provided packages resolve. Idempotent.
+        // Local packages may depend on feed packages, so refresh the index first.
         writeln!(
             writer,
             "{}",
@@ -335,8 +321,6 @@ mod tests {
 
     #[test]
     fn serialize_uci_emits_discrete_commands() {
-        // Discrete `uci <verb>` lines (not a batch heredoc) so a deploy script
-        // under `set -e` aborts at the first failing command.
         let mut configs = IndexMap::new();
         let mut sections = IndexMap::new();
         let mut options = IndexMap::new();
@@ -544,42 +528,6 @@ mod tests {
         let mut b = String::new();
         serialize_uci(&mut b, &build()).unwrap();
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn serialize_named_section_empty_type_succeeds() {
-        let mut configs = IndexMap::new();
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "lan".into(),
-            Section::Named(SectionData {
-                section_type: String::new(),
-                options: IndexMap::new(),
-            }),
-        );
-        configs.insert("network".into(), sections);
-
-        let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
-        assert!(w.contains("set network.lan="));
-    }
-
-    #[test]
-    fn serialize_list_section_empty_type_succeeds() {
-        let mut configs = IndexMap::new();
-        let mut sections = IndexMap::new();
-        sections.insert(
-            "dropbear".into(),
-            Section::List(vec![SectionData {
-                section_type: String::new(),
-                options: IndexMap::new(),
-            }]),
-        );
-        configs.insert("dropbear".into(), sections);
-
-        let mut w = String::new();
-        serialize_uci(&mut w, &configs).unwrap();
-        assert!(w.contains("add dropbear "));
     }
 
     #[test]
@@ -864,18 +812,13 @@ mod tests {
         assert!(normal.contains("apk add 'luci' 'tcpdump'"));
 
         let malicious = PkgBackend::Apk.install_expr(&["$(touch /tmp/pwned)".into(), "a;b".into()]);
-        // Each name must be wrapped in single quotes and escaped, never interpolated bare.
         assert!(malicious.contains("'$(touch /tmp/pwned)'"));
         assert!(malicious.contains("'a;b'"));
-        // The payload is wrapped in single quotes, so it cannot be executed by the shell.
         assert!(!malicious.contains("; touch"));
     }
 
     #[test]
     fn install_expr_exits_on_failure_after_retries() {
-        // Both backends must detect a failed install (all retries exhausted) and
-        // `exit 1` so `set -e` aborts the deploy script and reports failure —
-        // not a false success. Previously only `remove_expr` had this guard.
         for backend in [PkgBackend::Opkg, PkgBackend::Apk] {
             let expr = backend.install_expr(&["luci".into()]);
             assert!(expr.contains("__nuci_rc=1"), "{backend:?} seeds __nuci_rc");

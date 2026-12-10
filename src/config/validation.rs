@@ -18,37 +18,19 @@ pub(crate) fn is_valid_config_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
-fn is_valid_uci_type(s: &str) -> bool {
+pub(crate) fn is_valid_uci_type(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Reject option values that UCI cannot represent, or that our transport would
-/// silently corrupt.
-///
-/// Measured against `uci` 23.05.5 (OpenWrt 23.05) and `uci` 25.12.02 (25.12),
-/// which behave identically:
-///
-/// - NUL (0x00): the shell transport deletes it, landing a silent wrong value
-///   with exit 0 — `set -e` cannot catch it.
-/// - 0x01-0x08, 0x0B, 0x0C, 0x0E-0x1F: UCI rejects them ("uci: Parse error").
-/// - newline (0x0A): UCI accepts it, but the generator emits one option per
-///   line, so it splits one command into two and the deploy still reports success.
-///
-/// Everything else round-trips: space, tab, DEL, UTF-8, and the shell-significant
-/// characters backslash, quotes, dollar, semicolon, hash and equals.
+/// Reject values UCI cannot represent or our transport would corrupt: NUL is
+/// dropped by the shell (exit 0), C0 controls are rejected by `uci`, and a
+/// newline splits the one-option-per-line buffer; `uci` 23.05.5/25.12.02 agree.
 fn validate_uci_value_chars(value: &str, where_: &str) -> Result<(), ConfigError> {
     let bad = value.chars().find(|c| {
         let c = *c as u32;
-        // NUL (0x00) plus the C0 control range, minus tab (0x09) which UCI
-        // stores and round-trips correctly.
-        //
-        // Newline (0x0A) is included even though UCI itself accepts it: we
-        // emit each option as one line of a command buffer that is later split
-        // on newlines, so an embedded newline splits one command into two and
-        // the second half lands as a corrupted value (`a\nb` -> `a\nuci b`)
-        // while the deploy still reports success.
+        // C0 controls, minus tab (0x09), which UCI stores and round-trips.
         (c < 0x20 && c != 0x09) || c == 0x00
     });
     if let Some(bad) = bad {
@@ -125,12 +107,9 @@ fn validate_section_options(
     Ok(())
 }
 
-/// Validate the `rawUci` escape hatch on the final text of every line.
-///
-/// rawUci lines are emitted verbatim into the deploy script, so shell
-/// metacharacters can chain, substitute or redirect commands. Called twice on
-/// purpose: once on the raw config and again after secret interpolation, since
-/// an interpolated secret can introduce metacharacters.
+/// Validate the `rawUci` escape hatch: lines are emitted verbatim into the deploy
+/// script, so they must be a metacharacter-free `uci` command. Called again after
+/// secret interpolation, since an interpolated secret can introduce metacharacters.
 pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError> {
     let Some(raw) = raw else {
         return Ok(());
@@ -145,9 +124,6 @@ pub(crate) fn validate_raw_uci(raw: Option<&[String]>) -> Result<(), ConfigError
                 "rawUci[{i}] must be a 'uci' command, got: {trimmed}"
             )));
         }
-        // Reject any Shell metacharacter so a single "command" cannot chain,
-        // substitute, or redirect (newline/`;`, `$()`, backtick, `&`, `|`,
-        // `<`, `>`). This closes the injection gap.
         if has_shell_metacharacter(trimmed) {
             return Err(ConfigError::Validation(format!(
                 "rawUci[{i}] contains a shell metacharacter: {trimmed}"
@@ -244,8 +220,6 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
 
     if let Some(packages) = &root.packages {
         for spec in packages {
-            // Validates the package name charset at the boundary; a lone `-`
-            // or a shell-payload name is a config error, never passed through.
             PackageAction::parse(spec)?;
         }
     }
@@ -292,10 +266,7 @@ pub(crate) fn validate_root(root: &Root) -> Result<(), super::super::utils::erro
     Ok(())
 }
 
-/// Reject strings that could break out of a single Shell argument/command line.
-///
-/// rawUci lines are written verbatim, so a newline, `;`, `&`, `|`, backtick,
-/// `$`, `(`, `)`, `<`, `>` would inject Shell syntax.
+/// A rawUci line is written verbatim, so Shell syntax must not appear in it.
 fn has_shell_metacharacter(s: &str) -> bool {
     s.contains(['\n', '\r', ';', '&', '|', '`', '$', '(', ')', '<', '>'])
 }
@@ -466,6 +437,18 @@ mod tests {
         ] {
             assert_rejects(&anon_cfg(config, section, ty, options), expected);
         }
+    }
+
+    #[test]
+    fn rejects_empty_section_type() {
+        assert_rejects(
+            &named_cfg("firewall", "lan", "", IndexMap::new()),
+            "Invalid type",
+        );
+        assert_rejects(
+            &anon_cfg("firewall", "zone", "", IndexMap::new()),
+            "Invalid type",
+        );
     }
 
     #[test]
@@ -711,9 +694,6 @@ mod tests {
 
     #[test]
     fn rejects_raw_uci_shell_injection() {
-        // rawUci is written verbatim into the deploy script; any Shell
-        // metacharacter must be rejected so a single "command" cannot chain,
-        // substitute, or redirect.
         for bad in [
             "uci show system; rm -rf /",    // command chaining
             "uci set x=y $(id)",            // command substitution
@@ -730,8 +710,6 @@ mod tests {
             assert_rejects(&root, "shell metacharacter");
         }
 
-        // Values that legitimately contain a dot or equals are fine; only Shell
-        // metacharacters are rejected.
         let root = Root {
             raw_uci: Some(vec!["uci set network.lan.proto='static'".into()]),
             ..empty_root()

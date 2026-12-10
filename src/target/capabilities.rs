@@ -1,7 +1,5 @@
-//! Runtime discovery of target capabilities.
-//!
-//! The probed package manager wins over the declared JSON field; a mismatch is
-//! reported but does not block the deployment.
+//! Runtime discovery of target capabilities. The probed package manager wins
+//! over the declared JSON field; a mismatch is reported, not fatal.
 
 use crate::config::models::PkgBackend;
 use crate::target::deploy::{DeployConfig, SshExec};
@@ -27,9 +25,9 @@ pub fn discover_package_manager(
     }
 }
 
-/// Returns the probed backend, reporting a mismatch with the declared one.
+/// Returns the probed backend; a mismatch is an error callers downgrade to the probe.
 pub fn resolve_backend(declared: &str, discovered: PkgBackend) -> Result<PkgBackend, ConfigError> {
-    // Validate the declared value first: a typo like "apt" must still be rejected.
+    // Validate first, so a typo like "apt" is rejected before any comparison.
     let declared = PkgBackend::try_from(declared)?;
     if declared != discovered {
         return Err(ConfigError::Validation(format!(
@@ -119,15 +117,12 @@ mod tests {
 
     #[test]
     fn resolve_rejects_typo_declared_value() {
-        // declared is invalid -> still rejected even though target is fine.
         let err = resolve_backend("apt", PkgBackend::Apk).unwrap_err();
         assert!(format!("{err}").contains("Unsupported package manager: apt"));
     }
 
     #[test]
     fn resolve_mismatch_is_reported_but_probe_wins() {
-        // declared opkg but target is apk: error carries the mismatch, but the
-        // detected backend is what callers should use for execution.
         let err = resolve_backend("opkg", PkgBackend::Apk).unwrap_err();
         assert!(format!("{err}").contains("differs from target"));
     }

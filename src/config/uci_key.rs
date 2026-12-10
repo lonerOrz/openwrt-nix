@@ -19,6 +19,27 @@ pub(crate) fn is_named_section_key(key: &str) -> bool {
     !key.contains('@') && !key.contains('[') && key.matches('.').count() == 1
 }
 
+/// Splits an anonymous `uci show` key into `(config, type)`; accepts
+/// `config.@type[N]` and `config.@type[N].opt`, and rejects named keys.
+pub(crate) fn anonymous_section_type(key: &str) -> Option<(&str, &str)> {
+    let (config, rest) = key.split_once('.')?;
+    if config.is_empty() {
+        return None;
+    }
+    let rest = rest.strip_prefix('@')?;
+    let open = rest.find('[')?;
+    let close = open + rest[open..].find(']')?;
+    let ty = &rest[..open];
+    if ty.is_empty() {
+        return None;
+    }
+    let tail = &rest[close + 1..];
+    if !tail.is_empty() && !tail.starts_with('.') {
+        return None;
+    }
+    Some((config, ty))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +69,30 @@ mod tests {
         assert!(!is_named_section_key("config.@type[2]"));
         assert!(!is_named_section_key("network.lan.proto"));
         assert!(!is_named_section_key("network.lan.foo"));
+    }
+
+    #[test]
+    fn parses_anonymous_section_type() {
+        assert_eq!(
+            anonymous_section_type("system.@system[0]"),
+            Some(("system", "system"))
+        );
+        assert_eq!(
+            anonymous_section_type("system.@system[0].hostname"),
+            Some(("system", "system"))
+        );
+        assert_eq!(
+            anonymous_section_type("firewall.@zone[12].name"),
+            Some(("firewall", "zone"))
+        );
+    }
+
+    #[test]
+    fn rejects_non_anonymous_keys() {
+        assert_eq!(anonymous_section_type("network.lan"), None);
+        assert_eq!(anonymous_section_type("network.lan.proto"), None);
+        assert_eq!(anonymous_section_type(".@type[0]"), None);
+        assert_eq!(anonymous_section_type("config.@type"), None);
+        assert_eq!(anonymous_section_type(""), None);
     }
 }

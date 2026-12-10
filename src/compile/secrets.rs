@@ -19,7 +19,6 @@ impl SecretMap {
         Self { inner }
     }
 
-    /// The deliberate boundary where plaintext secret material is handed out.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.inner.get(key).map(|s| s.as_str())
     }
@@ -99,7 +98,6 @@ fn insert_secrets(
             .get(&secret_id)
             .is_some_and(|existing| existing != secret.as_str())
         {
-            // Return the conflicting key id, never the plaintext secret value.
             Err(secret_id)
         } else {
             secrets.insert(secret_id, secret.clone());
@@ -146,8 +144,7 @@ pub(crate) fn interpolate_secrets<'a>(
 
                 if is_valid_identifier {
                     return Err(ConfigError::Validation(format!(
-                        "Tried to use secret {}, but no secret with this name specified.",
-                        secret_name
+                        "No secret named '{secret_name}' is defined (referenced as @{secret_name}@)"
                     )));
                 } else {
                     current_pos = start + 1;
@@ -182,13 +179,9 @@ fn resolve_value(val: &mut Value, secrets: &HashMap<String, String>) -> Result<(
     Ok(())
 }
 
-/// Resolve `@name@` placeholders in a field whitelist.
-///
-/// Interpolated: `settings[*].options[*]`, `packageSources.{opkgFeeds,apkRepositories}`,
-/// `rawUci[*]`, `files[*].content` (Text only), `sshKeys[*]`.
-/// Not interpolated: `packages`, `packageSources.localPackages`, `files[*].base64`.
-///
-/// `@name@` is project-local (not sops-nix's `{{name}}`); unknown identifiers error.
+/// Resolve `@name@` placeholders in `settings`, feeds, `rawUci`, text `files` and
+/// `sshKeys`; never `packages`, `localPackages` or base64 content. Placeholders
+/// are project-local (`@name@`), not sops-nix's `{{name}}`; unknown ids error.
 pub(crate) fn resolve_secrets(
     mut root: Root,
     secrets: &HashMap<String, String>,
@@ -280,7 +273,7 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
                 }
                 if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
                     return Err(ConfigError::Validation(format!(
-                        "Secret key '{}' conflicts with different values across files. File causing conflict: '{}'",
+                        "Secret key '{}' conflicts with a different value; second definition in '{}'",
                         conflict,
                         path.display()
                     )));
@@ -291,10 +284,9 @@ pub(crate) fn load_secrets_dir(dir_path: &str) -> Result<HashMap<String, String>
     Ok(secrets)
 }
 
-/// Merge `incoming` into `existing`: identical values merge, conflicting values error.
-///
-/// A bare `HashMap::extend` would silently overwrite the SOPS value with the
-/// directory value. The error names the conflicting key, never the plaintext.
+/// Merge `incoming` into `existing`: identical values merge, conflicting values
+/// error naming the key, never the plaintext. A bare `extend` would silently
+/// overwrite the SOPS value.
 pub(crate) fn merge_secrets(
     existing: &mut HashMap<String, String>,
     incoming: HashMap<String, String>,
@@ -303,9 +295,8 @@ pub(crate) fn merge_secrets(
         if let Some(prev) = existing.get(&k) {
             if prev != &v {
                 return Err(ConfigError::Validation(format!(
-                    "Secret key '{k}' conflicts with a different value loaded from another \
-                     secret source; secret values must be consistent across SOPS and the \
-                     secrets directory"
+                    "Secret key '{k}' conflicts with a different value from another secret \
+                     source; SOPS and the secrets directory must agree"
                 )));
             }
         } else {
@@ -361,7 +352,7 @@ pub(crate) fn decrypt_sops_mem(root: &Root) -> Result<HashMap<String, String>, C
             }
             if let Err(conflict) = insert_secrets(&mut secrets, &mut Vec::new(), k, v) {
                 return Err(ConfigError::Sops(format!(
-                    "Secret key '{conflict}' conflicts with different values across SOPS files. File causing conflict: '{file}'"
+                    "Secret key '{conflict}' conflicts with a different value; second definition in SOPS file '{file}'"
                 )));
             }
         }
@@ -379,7 +370,6 @@ mod tests {
 
     #[test]
     fn secret_map_debug_redacts_values() {
-        // Plaintext secret material must never reach a log.
         let mut m = std::collections::HashMap::new();
         m.insert("root_password".to_string(), "PLAINTEXT_PW".to_string());
         m.insert("wifi_pass".to_string(), "PLAINTEXT_WIFI".to_string());
@@ -388,10 +378,8 @@ mod tests {
         let dbg = format!("{sm:?}");
         assert!(!dbg.contains("PLAINTEXT_PW"), "secret leaked: {dbg}");
         assert!(!dbg.contains("PLAINTEXT_WIFI"), "secret leaked: {dbg}");
-        // Identifiers are safe and useful for debugging.
         assert!(dbg.contains("root_password"), "got: {dbg}");
         assert!(dbg.contains("count: 2"), "got: {dbg}");
-        // The only way to read a value is an explicit get().
         assert_eq!(sm.get("root_password"), Some("PLAINTEXT_PW"));
         assert_eq!(sm.get("missing"), None);
         assert!(sm.contains_key("wifi_pass"));
@@ -638,7 +626,6 @@ mod tests {
 
     #[test]
     fn resolve_secrets_file_base64_not_interpolated() {
-        // Base64 must not be interpolated — substitution would corrupt the encoded bytes.
         let root = Root {
             files: Some(vec![crate::config::models::File {
                 path: "/usr/bin/blob".into(),
@@ -733,8 +720,6 @@ mod tests {
 
     #[test]
     fn load_secrets_same_key_same_value_ok() {
-        // Same key with identical value across files is an idempotent merge, not a
-        // conflict: must succeed and keep the value.
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("a.json"), r#"{"key": "same_val"}"#).unwrap();
         fs::write(dir.path().join("b.json"), r#"{"key": "same_val"}"#).unwrap();
@@ -744,8 +729,7 @@ mod tests {
 
     #[test]
     fn load_secrets_nested_conflict_errors() {
-        // Nested objects: db.password differs across files -> fully-qualified id
-        // 'db.password' must conflict and surface in the error.
+        // The error must carry the fully-qualified id, `db.password`.
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join("a.json"),
@@ -764,18 +748,15 @@ mod tests {
             msg.contains("db.password"),
             "expected qualified id, got: {msg}"
         );
-        // Secret plaintext must never leak into the error.
         assert!(!msg.contains("secret_a"), "plaintext leaked: {msg}");
         assert!(!msg.contains("secret_b"), "plaintext leaked: {msg}");
     }
 
-    // The conflict-detection logic lives in insert_secrets and is shared by both
-    // load_secrets_dir and decrypt_sops_mem. These tests pin its semantics without
-    // requiring the sops/age binaries (which may be absent in CI).
+    // insert_secrets backs both load_secrets_dir and decrypt_sops_mem; these
+    // tests pin its semantics without the sops/age binaries.
 
     #[test]
     fn insert_secrets_same_key_same_value_ok() {
-        // Same id with identical value across files -> no conflict (idempotent merge).
         let mut secrets = HashMap::new();
         let mut id_path = Vec::new();
         insert_secrets(
@@ -814,15 +795,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "key");
-        // Secret plaintext must never appear in the returned id.
         assert!(!err.contains('a'));
         assert!(!err.contains('b'));
     }
 
     #[test]
     fn insert_secrets_nested_conflict_errors() {
-        // Two files both define db.password with different values, nested under
-        // different top-level objects -> the fully-qualified id must conflict.
         let mut secrets = HashMap::new();
         let mut id_path = Vec::new();
         insert_secrets(
@@ -890,7 +868,6 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
 
-        // Encrypt two files that share a key but disagree on the value.
         let plain_a = dir.path().join("a.json");
         fs::write(&plain_a, r#"{"key": "val_a"}"#).unwrap();
         let enc_a = dir.path().join("a.enc.json");
@@ -939,7 +916,6 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        // The decryption child process inherits this to locate the age key.
         unsafe {
             std::env::set_var("SOPS_AGE_KEY_FILE", key_file.to_str().unwrap());
         }
@@ -966,7 +942,6 @@ mod tests {
             msg.contains("key"),
             "expected key name in error, got: {msg}"
         );
-        // Ensure secret plaintext never leaks into the error.
         assert!(!msg.contains("val_a"), "plaintext leaked: {msg}");
         assert!(!msg.contains("val_b"), "plaintext leaked: {msg}");
     }
@@ -1024,10 +999,9 @@ mod tests {
 
         let err = interpolate_secrets("has@in@middle@here", &HashMap::new()).unwrap_err();
         let msg = format!("{err}");
-        // The error must name the referenced secret and explain it is missing —
-        // not a vague substring match that could pass on any message containing "in".
+        // Match the full sentence: "in" alone would pass on many messages.
         assert!(
-            msg.contains("Tried to use secret in, but no secret with this name specified."),
+            msg.contains("No secret named 'in' is defined"),
             "expected missing-secret error, got: {msg}"
         );
     }
@@ -1060,7 +1034,6 @@ mod tests {
             "expected conflict error, got: {msg}"
         );
         assert!(msg.contains("wifi_pass"), "expected key name, got: {msg}");
-        // Plaintext values must never leak into the error message.
         assert!(!msg.contains("'s3cr3t'"), "plaintext leaked: {msg}");
         assert!(!msg.contains("'other'"), "plaintext leaked: {msg}");
     }

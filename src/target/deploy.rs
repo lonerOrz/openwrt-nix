@@ -1,19 +1,22 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::compile::pipeline::compile_config;
+use crate::compile::uci::render_wipe;
 use crate::config::models::{PkgBackend, Section};
-use crate::config::uci_key::is_named_section_key;
+use crate::config::uci_key::{anonymous_section_type, is_named_section_key};
+use crate::config::validation::is_valid_uci_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::diff::{
     SERVICE_SEPARATOR, build_discovery_command, extract_desired_map, parse_services, parse_uci_show,
 };
 use crate::utils::error::ConfigError;
 use indexmap::IndexMap;
-/// Removes the per-deploy staging script and watchdog pid file when `run` returns
-/// early; RAII, dropped on every `return`.
+/// Removes the staging script and watchdog pid file on early return; RAII, dropped
+/// on every `return`.
 struct StagingCleanup<'a> {
     target: &'a str,
     ssh: &'a dyn SshExec,
@@ -22,7 +25,7 @@ struct StagingCleanup<'a> {
 }
 
 impl<'a> StagingCleanup<'a> {
-    /// Starts inert: no remote `rm` until the staging script was actually uploaded.
+    /// Starts inert: no remote `rm` until the staging script is uploaded.
     fn new(target: &'a str, ssh: &'a dyn SshExec, config: &'a DeployConfig) -> Self {
         Self {
             target,
@@ -31,11 +34,9 @@ impl<'a> StagingCleanup<'a> {
             active: false,
         }
     }
-    /// Arm the guard: the staging script exists and must be removed on early return.
     fn arm(&mut self) {
         self.active = true;
     }
-    /// Disarms the guard so the success path does not double-exec.
     fn disarm(&mut self) {
         self.active = false;
     }
@@ -60,7 +61,7 @@ pub struct DeployConfig {
     pub identity_file: Option<String>,
     pub force: bool,
     pub no_sops: bool,
-    /// Echo captured remote stdout/stderr of deploy/diff to the local terminal instead of discarding it.
+    /// Echo captured remote stdout/stderr of deploy/diff locally.
     pub verbose: bool,
     pub watchdog_timeout: u64,
 }
@@ -158,7 +159,7 @@ pub fn ssh_exec(
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
         // Surface the remote diagnostic so a failed UCI batch reports which
-        // command broke, not just a non-zero exit.
+        // command broke.
         return Err(ConfigError::Deploy(format!(
             "SSH command failed on {target} (exit {}): {}{}",
             output.status.code().unwrap_or(-1),
@@ -170,9 +171,8 @@ pub fn ssh_exec(
             }
         )));
     }
-    // Stderr is captured (not inherited) so failures embed the remote diagnostic
-    // in ConfigError; on success it is mirrored to local stderr to keep warning
-    // visibility (e.g. opkg "Collected errors: ...").
+    // Stderr is captured so failures can embed the remote diagnostic; on success
+    // it is mirrored to local stderr to keep warnings visible.
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
@@ -199,9 +199,35 @@ fn get_local_deployer_key() -> Option<String> {
         .and_then(|s| s.lines().next().map(String::from))
 }
 
+/// Anonymous `(config, type)` pairs a `rawUci` line may create or address; the
+/// orphan wipe runs before raw lines, so a type they still reference must survive
+/// or `uci set firewall.@rule[0].x=y` fails.
+fn raw_uci_protected_types(raw: &[String]) -> BTreeSet<(&str, &str)> {
+    let mut out = BTreeSet::new();
+    for line in raw {
+        for token in line.split_whitespace() {
+            if let Some((config, rest)) = token.split_once(".@") {
+                let ty = rest.split('[').next().unwrap_or("");
+                if is_valid_uci_type(config) && is_valid_uci_type(ty) {
+                    out.insert((config, ty));
+                }
+            }
+        }
+        // `uci add <config> <type>` names the type without an `@` path.
+        if let Some(rest) = line.trim().strip_prefix("uci add ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(config), Some(ty)) = (parts.next(), parts.next()) {
+                out.insert((config, ty));
+            }
+        }
+    }
+    out
+}
+
 fn orphan_delete_commands(
     remote: &BTreeMap<String, String>,
     desired: &IndexMap<String, IndexMap<String, Section>>,
+    raw_uci: &[String],
 ) -> String {
     let desired_named: HashSet<String> = desired
         .iter()
@@ -213,17 +239,62 @@ fn orphan_delete_commands(
         })
         .collect();
 
+    let declared_anonymous: BTreeSet<(&str, &str)> = desired
+        .iter()
+        .flat_map(|(config, sections)| {
+            sections.values().flat_map(move |section| match section {
+                Section::List(items) => items
+                    .iter()
+                    .map(move |item| (config.as_str(), item.section_type.as_str()))
+                    .collect::<Vec<_>>(),
+                Section::Named(_) => Vec::new(),
+            })
+        })
+        .collect();
+
+    let protected = raw_uci_protected_types(raw_uci);
+    let stale_anonymous: BTreeSet<(String, String)> = remote
+        .keys()
+        .filter_map(|key| anonymous_section_type(key))
+        .filter(|pair| !declared_anonymous.contains(pair))
+        .filter(|pair| !protected.contains(pair))
+        .map(|(config, ty)| (config.to_string(), ty.to_string()))
+        .collect();
+
     let mut out = String::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+
     for key in remote.keys() {
         if !is_named_section_key(key) {
             continue;
         }
         if !desired_named.contains(key) {
-            out.push_str(&format!(
-                "if uci -q get {key} >/dev/null 2>&1; then uci -q delete {key}; fi\n"
-            ));
+            let _ = writeln!(
+                out,
+                "if uci -q get {key} >/dev/null 2>&1; then uci -q delete {key}; fi"
+            );
+            if let Some((config, _)) = key.split_once('.') {
+                touched.insert(config.to_string());
+            }
         }
     }
+
+    for (config, ty) in &stale_anonymous {
+        render_wipe(&mut out, config, ty);
+        touched.insert(config.clone());
+    }
+
+    // A config with no settings never commits, so its orphan deletes would stay
+    // in the staging directory.
+    for config in &touched {
+        if desired
+            .get(config)
+            .is_none_or(|sections| sections.is_empty())
+        {
+            let _ = writeln!(out, "uci commit {config}");
+        }
+    }
+
     out
 }
 
@@ -234,11 +305,9 @@ pub fn run(
     secrets_dir: Option<&Path>,
     ssh: &dyn SshExec,
 ) -> Result<(), ConfigError> {
-    // Drop guard (see StagingCleanup): removes the staging script + watchdog pid
-    // on any early return; the success path disarms it after the full cleanup.
     let mut staging_cleanup = StagingCleanup::new(target, ssh, config);
-    // The package manager actually on the target wins; probe only when the config
-    // emits package-manager commands. Pure UCI/file deployments need no SSH probe.
+    // The target's package manager wins; probe only when the config emits
+    // package-manager commands.
     let hint = crate::compile::pipeline::read_package_manager_hint(json_path)?;
     let backend = if hint.needs_pm {
         let discovered = discover_package_manager(ssh, target, config)?;
@@ -278,12 +347,19 @@ pub fn run(
     }
 
     let desired_map = extract_desired_map(&compiled.resolved_root.settings);
-    let orphan_cmds = orphan_delete_commands(&remote_map, &compiled.resolved_root.settings);
+    let orphan_cmds = orphan_delete_commands(
+        &remote_map,
+        &compiled.resolved_root.settings,
+        compiled
+            .resolved_root
+            .raw_uci
+            .as_deref()
+            .unwrap_or_default(),
+    );
     let has_orphans = !orphan_cmds.is_empty();
 
-    // remote_map/desired_map only cover UCI settings, so any non-settings resource
-    // (files, packages, rawUci, sshKeys, secrets) forces a deploy — no remote
-    // state tracking exists for those.
+    // The diff only covers UCI settings; any other resource forces a deploy
+    // because no remote state is tracked for it.
     let has_non_setting_changes = {
         let root = &compiled.resolved_root;
         root.files.as_ref().is_some_and(|f| !f.is_empty())
@@ -322,10 +398,8 @@ pub fn run(
             verbose: config.verbose,
         },
     );
-    // Arm the staging guard now: the script is about to be uploaded via this exec,
-    // and `cat > /tmp/deploy.sh` runs (and writes the file) before `&& sh` can
-    // fail. Any `set -e` abort inside the script returns early via `?` below, and
-    // the guard's Drop then removes the staged script.
+    // Arm before uploading: `cat > /tmp/deploy.sh` writes the file before `&& sh`
+    // can fail, so any later early return must clean it up.
     staging_cleanup.arm();
     let deploy_out = ssh.exec(
         target,
@@ -334,15 +408,10 @@ pub fn run(
         config,
     )?;
     if config.verbose {
-        // Echo captured stdout that the deploy flow would otherwise discard.
         print!("{deploy_out}");
     }
 
     eprintln!("Waiting for target to come back (60s rollback window)...");
-    // The reconnect probe and the success cleanup are merged into one exec: the
-    // first round-trip that succeeds both verifies connectivity *and* runs the
-    // best-effort cleanup, eliminating up to two extra SSH round-trips after a
-    // successful reconnect.
     let cleanup = "test -f /tmp/.uci-watchdog-pid && kill $(cat /tmp/.uci-watchdog-pid); \
                    rm -rf /etc/.uci-rollback-backup /etc/init.d/nuci_rollback \
                           /etc/rc.d/S15nuci_rollback /tmp/.uci-watchdog-pid \
@@ -350,17 +419,15 @@ pub fn run(
     let mut connected = false;
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // Connectivity = the SSH link itself is up (probe `true` succeeds iff the
-        // exec runs). This must NOT depend on the watchdog pid file: after a prior
-        // successful deploy the pid is cleaned up, and a subsequent deploy would
-        // otherwise be misreported as "not back".
+        // Connectivity means the SSH link is up (probe `true` runs iff it is). It
+        // must not depend on the watchdog pid file: a prior successful deploy
+        // cleaned that up, and a later deploy would then be misreported.
         if ssh
             .exec(target, &format!("true && {cleanup}"), None, config)
             .is_ok()
         {
             eprintln!("Connectivity verified.");
-            // Full success cleanup done above (best-effort); disarm the RAII guard
-            // so its Drop does not issue a redundant remote `rm`.
+            // Cleanup already ran above; disarm so Drop issues no extra `rm`.
             staging_cleanup.disarm();
             connected = true;
             break;
@@ -399,10 +466,10 @@ mod tests {
         remote.insert("network.lan.proto".into(), "static".into());
         remote.insert("network.@interface[0]".into(), "interface".into());
 
-        let cmds = orphan_delete_commands(&remote, &settings);
+        let cmds = orphan_delete_commands(&remote, &settings, &[]);
         assert!(cmds.contains("uci -q delete network.guest"));
         assert!(!cmds.contains("uci -q delete network.lan"));
-        assert!(!cmds.contains("uci -q delete network.@interface"));
+        assert!(cmds.contains("while uci -q delete network.@interface[0]; do :; done"));
     }
 
     #[test]
@@ -420,7 +487,149 @@ mod tests {
 
         let mut remote = BTreeMap::new();
         remote.insert("network.lan".into(), "interface".into());
-        assert!(orphan_delete_commands(&remote, &settings).is_empty());
+        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
+    }
+
+    fn list_section(ty: &str) -> Section {
+        Section::List(vec![crate::config::models::SectionData {
+            section_type: ty.into(),
+            options: IndexMap::new(),
+        }])
+    }
+
+    #[test]
+    fn orphan_wipes_undeclared_anonymous_type() {
+        let mut settings = IndexMap::new();
+        settings.insert("network".into(), IndexMap::new());
+
+        let mut remote = BTreeMap::new();
+        remote.insert("network.@interface[0]".into(), "interface".into());
+        remote.insert("network.@interface[0].proto".into(), "static".into());
+
+        let cmds = orphan_delete_commands(&remote, &settings, &[]);
+        assert_eq!(
+            cmds.matches("while uci -q delete network.@interface[0]; do :; done")
+                .count(),
+            1,
+            "{cmds}"
+        );
+    }
+
+    #[test]
+    fn orphan_leaves_declared_anonymous_type_alone() {
+        let mut sections = IndexMap::new();
+        sections.insert("iface".into(), list_section("interface"));
+        let mut settings = IndexMap::new();
+        settings.insert("network".into(), sections);
+
+        let mut remote = BTreeMap::new();
+        remote.insert("network.@interface[0]".into(), "interface".into());
+        remote.insert("network.@interface[0].proto".into(), "static".into());
+
+        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
+    }
+
+    #[test]
+    fn orphan_wipes_sorted_and_deduped() {
+        let mut settings = IndexMap::new();
+        settings.insert("network".into(), IndexMap::new());
+        settings.insert("firewall".into(), IndexMap::new());
+
+        let mut remote = BTreeMap::new();
+        for key in [
+            "network.@interface[1]",
+            "network.@interface[1].proto",
+            "network.@interface[0]",
+            "firewall.@zone[0]",
+            "firewall.@zone[0].name",
+            "firewall.@rule[0]",
+        ] {
+            remote.insert(key.into(), "x".into());
+        }
+
+        let cmds = orphan_delete_commands(&remote, &settings, &[]);
+        let wipes: Vec<&str> = cmds
+            .lines()
+            .filter(|line| line.starts_with("while "))
+            .collect();
+        assert_eq!(
+            wipes,
+            vec![
+                "while uci -q delete firewall.@rule[0]; do :; done",
+                "while uci -q delete firewall.@zone[0]; do :; done",
+                "while uci -q delete network.@interface[0]; do :; done",
+            ],
+            "{cmds}"
+        );
+    }
+
+    #[test]
+    fn orphan_commits_bodyless_config() {
+        let settings = IndexMap::new();
+
+        let mut remote = BTreeMap::new();
+        remote.insert("network.@interface[0]".into(), "interface".into());
+
+        let cmds = orphan_delete_commands(&remote, &settings, &[]);
+        assert!(cmds.contains("uci commit network"), "{cmds}");
+        assert!(
+            cmds.find("while ").unwrap() < cmds.find("uci commit network").unwrap(),
+            "{cmds}"
+        );
+    }
+
+    #[test]
+    fn orphan_does_not_commit_config_with_body() {
+        let mut sections = IndexMap::new();
+        sections.insert("iface".into(), list_section("interface"));
+        let mut settings = IndexMap::new();
+        settings.insert("network".into(), sections);
+
+        let mut remote = BTreeMap::new();
+        remote.insert("network.@interface[0]".into(), "interface".into());
+
+        assert!(orphan_delete_commands(&remote, &settings, &[]).is_empty());
+    }
+
+    #[test]
+    fn orphan_spares_type_referenced_by_raw_uci_path() {
+        let mut settings = IndexMap::new();
+        settings.insert("firewall".into(), IndexMap::new());
+
+        let mut remote = BTreeMap::new();
+        remote.insert("firewall.@rule[0]".into(), "rule".into());
+        remote.insert("firewall.@rule[0].target".into(), "ACCEPT".into());
+        remote.insert("firewall.@zone[0]".into(), "zone".into());
+
+        let raw = vec!["uci set firewall.@rule[0].dest='wan'".to_string()];
+        let cmds = orphan_delete_commands(&remote, &settings, &raw);
+        assert!(!cmds.contains("@rule"), "{cmds}");
+        assert!(cmds.contains("while uci -q delete firewall.@zone[0]; do :; done"));
+    }
+
+    #[test]
+    fn orphan_spares_type_created_by_raw_uci_add() {
+        let mut settings = IndexMap::new();
+        settings.insert("firewall".into(), IndexMap::new());
+
+        let mut remote = BTreeMap::new();
+        remote.insert("firewall.@redirect[0]".into(), "redirect".into());
+
+        let raw = vec!["uci add firewall redirect".to_string()];
+        assert!(orphan_delete_commands(&remote, &settings, &raw).is_empty());
+    }
+
+    #[test]
+    fn raw_uci_protected_types_ignores_unrelated_tokens() {
+        let raw = vec![
+            "uci set network.lan.proto='static'".to_string(),
+            "uci commit network".to_string(),
+        ];
+        assert!(raw_uci_protected_types(&raw).is_empty());
+        assert_eq!(
+            raw_uci_protected_types(&["uci set system.@system[0].hostname=x".to_string()]),
+            BTreeSet::from([("system", "system")])
+        );
     }
 
     struct FakeSsh {
@@ -438,7 +647,7 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((cmd.to_string(), stdin_data.map(|d| d.to_vec())));
-            // Answer the capability probe so discovery succeeds in offline tests.
+            // Answer the capability probe so offline tests get past discovery.
             if cmd.contains("command -v apk") {
                 return Ok("opkg\n".to_string());
             }
@@ -479,7 +688,6 @@ mod tests {
         run(f.path(), "root@127.0.0.1", &config, None, &ssh).unwrap();
 
         let calls = ssh.calls.borrow();
-        // discovery(0) + deploy(1) + reconnect/cleanup merged(2).
         assert_eq!(calls.len(), 3);
         let (deploy_cmd, deploy_stdin) = &calls[1];
         assert_eq!(deploy_cmd, "cat > /tmp/deploy.sh && sh /tmp/deploy.sh");
@@ -577,7 +785,6 @@ mod tests {
 
         assert!(script.contains("echo 'aGVsbG8=' | base64 -d > '/usr/bin/blob.tmp'"));
         assert!(script.contains("chmod 755 '/usr/bin/blob.tmp'"));
-        // Post-write checksum verify is against the .tmp file before rename.
         assert!(script.contains("sha256sum '/usr/bin/blob.tmp'"));
         assert!(
             script.contains("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
@@ -835,9 +1042,8 @@ mod tests {
         run(f.path(), "root@127.0.0.1", &config, None, &ssh).unwrap();
 
         // First run: calls[0]=deploy script, calls[1]=capability probe,
-        // calls[2]=reconnect probe + success cleanup (merged into one exec;
-        // discovery is skipped when there are no settings to manage). Second
-        // run appends its own 3 calls, so the second deploy script is at calls[3].
+        // calls[2]=reconnect+cleanup (no discovery without settings). The second
+        // run appends 3 calls, so its deploy script is calls[3].
         {
             let calls = ssh.calls.borrow();
             let script = String::from_utf8_lossy(calls[0].1.as_ref().unwrap());
@@ -860,14 +1066,12 @@ mod tests {
         run(f2.path(), "root@127.0.0.1", &config, None, &ssh).unwrap();
         {
             let calls = ssh.calls.borrow();
-            // calls[2] is the second deploy script (first 2 calls are from the first run)
             let script2 = String::from_utf8_lossy(calls[2].1.as_ref().unwrap());
             assert!(script2.contains("base64 -d > '/tmp/bin.tmp'"));
             assert!(script2.contains("mv -f '/tmp/bin.tmp' '/tmp/bin'"));
         }
     }
 
-    /// A failed remote deploy must still leave no staging script.
     #[test]
     fn run_cleans_staging_script_on_failed_deploy() {
         use std::io::Write;
@@ -892,8 +1096,7 @@ mod tests {
             watchdog_timeout: 60,
             verbose: false,
         };
-        // FailingSsh succeeds on the capability probe but errors when asked to run
-        // the deploy script, simulating a `set -e` abort on the target.
+        // Errors only on the deploy script, simulating a `set -e` abort on the target.
         let ssh = FailingSsh {
             calls: std::cell::RefCell::new(Vec::new()),
         };
@@ -933,7 +1136,6 @@ mod tests {
             if cmd.contains("command -v apk") {
                 return Ok("opkg\n".to_string());
             }
-            // The deploy script is run via `cat > /tmp/deploy.sh && sh /tmp/deploy.sh`.
             if cmd.contains("sh /tmp/deploy.sh") {
                 return Err(ConfigError::Deploy("simulated deploy failure".into()));
             }

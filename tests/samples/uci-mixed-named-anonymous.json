@@ -1,0 +1,13 @@
+{
+  "packageManager": "opkg",
+  "settings": {
+    "firewall": {
+      "docker": {
+        "_type": "zone",
+        "name": "docker",
+        "input": "ACCEPT"
+      },
+      "zones": [{ "_type": "zone", "name": "lan", "input": "REJECT" }]
+    }
+  }
+}

@@ -9,16 +9,14 @@ use std::time::Duration;
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 
-// Safety Invariant: DOCKER_HOST is set once per process for the test harness.
-// Rootless Podman's API socket lives under the user's runtime dir, not /run/podman/podman.sock.
 pub struct Target {
     pub role: String,
     pub host: String,
     pub port: u16,
     pub name: String,
     pub _container: Option<testcontainers::ContainerAsync<testcontainers::GenericImage>>,
-    /// Serializes mutating access so concurrent tests cannot clobber the shared
-    /// singleton paths (`/tmp/deploy.sh`, the rollback backup, `reload_config`).
+    /// Deploy writes singleton paths on the target (`/tmp/deploy.sh`, the
+    /// rollback backup, `reload_config`), so mutating access is serialized.
     pub lock: std::sync::Mutex<()>,
 }
 
@@ -26,7 +24,6 @@ impl Target {
     pub async fn new(role: &str) -> Option<Self> {
         let engine = std::env::var("CONTAINER_ENGINE").unwrap_or_else(|_| "podman".to_string());
 
-        // Resolution priority: explicit DOCKER_HOST > rootless > rootful fallback.
         let docker_host = if std::env::var("DOCKER_HOST").is_ok() {
             std::env::var("DOCKER_HOST").unwrap()
         } else if engine == "podman" {
@@ -93,8 +90,6 @@ impl Target {
         })
     }
 
-    /// Serialize a closure against this container's lock; concurrent deploys
-    /// would corrupt the singleton paths.
     pub(crate) fn guarded<T>(&self, f: impl FnOnce() -> T) -> T {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
@@ -213,7 +208,7 @@ impl Target {
         };
         let target = format!("root@{}", self.host);
 
-        // Safety Invariant: Single-threaded scope setting for SOPS age key file during container deploy.
+        // `set_var` is thread-unsafe; safe here because every caller holds the lock.
         unsafe {
             std::env::set_var("SOPS_AGE_KEY_FILE", sops_key_file().to_str().unwrap());
         }
@@ -221,8 +216,7 @@ impl Target {
             .expect("nuci deploy failed during integration test");
     }
 
-    /// Lock-free deploy+restore primitive; wrap it in the mutex to keep a
-    /// neighbouring test's deferred reload from contaminating shared state.
+    /// Lock-free; the caller must already hold the lock.
     pub(crate) fn reset_uci_state_inner(&self) {
         let json = if self.role == "opkg" {
             opkg_reset_json_path()
@@ -256,9 +250,8 @@ fn detect_engine() -> &'static str {
     })
 }
 
-// Container Rootfs Limitation: OpenWrt rootfs containers do not run procd as PID 1,
-// requiring a mocked /sbin/reload_config that directly reloads init.d scripts without
-// severing dropbear SSH.
+// OpenWrt rootfs containers do not run procd as PID 1, so /sbin/reload_config
+// is mocked to reload init.d scripts directly and never restart dropbear.
 const RELOAD_CONFIG_ORIGINAL: &str = "#!/bin/sh\n\
      for s in /etc/init.d/*; do\n\
      case \"$s\" in\n\
@@ -269,8 +262,7 @@ const RELOAD_CONFIG_ORIGINAL: &str = "#!/bin/sh\n\
      exit 0\n";
 
 fn restore_reload_config(target: &Target) {
-    // Called from inside `Target::guarded` (reset_uci_state), so use the
-    // lock-free inner exec to avoid re-acquiring the non-reentrant mutex.
+    // Runs under `Target::guarded`; use the inner exec, the mutex is not reentrant.
     target.sh_inner(&format!(
         "cat > /sbin/reload_config <<'EOF'\n{}\nEOF\nchmod +x /sbin/reload_config",
         RELOAD_CONFIG_ORIGINAL

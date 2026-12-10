@@ -1,5 +1,4 @@
-//! Renders the remote deploy script from an already secret-resolved `Root`.
-//! Pure renderer: no IO, no execution.
+//! Renders the remote deploy script from a secret-resolved `Root`; pure, no IO.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -33,7 +32,8 @@ fn reload_commands(modified: &[String], service_map: &BTreeMap<String, String>) 
     out
 }
 
-/// Installs `S15nuci_rollback`, restoring `/etc/config` on next boot if a rollback is pending.
+/// Installs `S15nuci_rollback`, restoring `/etc/config` on next boot when a
+/// rollback is pending.
 fn boot_rollback_hook() -> String {
     let mut s = String::from("cp -a /etc/config /etc/.uci-rollback-backup\n");
     s.push_str("mkdir -p /etc/init.d /etc/rc.d\n");
@@ -80,17 +80,13 @@ fn render_ssh_keys(keys: &[String], deployer_key: Option<&str>) -> String {
     )
 }
 
-/// Uses `chpasswd` when available, else `passwd`; emits nothing without a password.
 fn render_root_password(root_password: &str) -> String {
     if root_password.is_empty() {
         return String::new();
     }
-    // `chpasswd` reads `user:password` from stdin, so the password is carried in
-    // a single-quoted heredoc body — safe for any password content (quotes, `%`,
-    // backslashes). The `passwd` fallback pipes two copies of the password into
-    // `passwd root`; it is the *format arguments* that are shell-quoted (NOT
-    // interpolated bare inside single quotes), so a password containing `'` or
-    // other shell-significant characters cannot break out of the argument.
+    // `chpasswd` reads `user:password` from stdin inside a quoted heredoc, so any
+    // password content is literal. The `passwd` fallback passes it as `printf`
+    // arguments through `shell_quote`, so a `'` cannot break out.
     format!(
         "if command -v chpasswd >/dev/null 2>&1; then\n\
          chpasswd <<'CHPWD'\nroot:{root_password}\nCHPWD\n\
@@ -102,9 +98,8 @@ fn render_root_password(root_password: &str) -> String {
     )
 }
 
-/// Arms the detach-on-disconnect watchdog WITHOUT running a reload.
-/// It reverts only when the `/tmp/.nuci-deploy-ok` sentinel is absent, and MUST be
-/// armed before the UCI stage so mid-apply failures fall inside the window.
+/// Arms the detach-on-disconnect watchdog without reloading. It reverts only
+/// when `/tmp/.nuci-deploy-ok` is absent, and MUST be armed before the UCI stage.
 fn arm_watchdog(reload_cmds: &str, watchdog_timeout: u64) -> String {
     format!(
         "( trap '' HUP; sleep {watchdog_timeout}; \
@@ -118,12 +113,11 @@ fn arm_watchdog(reload_cmds: &str, watchdog_timeout: u64) -> String {
     )
 }
 
-/// Foreground reload tail, emitted only after a successful UCI apply.
+/// Reload tail, backgrounded so it cannot delay the script's exit.
 fn render_success_reload(reload_cmds: &str) -> String {
     format!("( sleep 1; {reload_cmds} ) >/dev/null 2>&1 &\n")
 }
 
-/// All inputs needed to render the remote deploy script.
 pub struct RenderInput<'a> {
     pub root: &'a Root,
     pub secrets: &'a SecretMap,
@@ -138,11 +132,7 @@ pub struct RenderInput<'a> {
 }
 
 /// Renders the full remote script: keys, password, files, rollback hook, UCI stage,
-/// sentinel, packages, detached reload.
-///
-/// When `verbose` is set, the script enables `set -x` tracing and emits a
-/// `[nuci] stage:` banner before each logical stage so `--verbose` surfaces an
-/// ordered, per-stage view.
+/// sentinel, packages, detached reload. `verbose` adds `set -x` and a per-stage banner.
 pub fn build_remote_script(input: &RenderInput) -> String {
     let RenderInput {
         root,
@@ -157,9 +147,8 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     } = input;
     let mut script = String::with_capacity(4096);
 
-    // `set -e` first: any stage failure (SSH key write, file render, or a UCI op
-    // error) aborts the script with a non-zero exit, which the SSH layer reports
-    // as a deploy failure — never a false success.
+    // `set -e` first, so any stage failure aborts with a non-zero exit that the
+    // SSH layer reports as a deploy failure.
     script.push_str("set -e\n");
     if *verbose {
         script.push_str("set -x\n");
@@ -186,17 +175,14 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     stage(&mut script, "uci");
     // Backup + boot hook first, so a rollback target exists before we mutate.
     script.push_str(&boot_rollback_hook());
-    // Arm the timeout-rollback watchdog before applying: it reverts only if the
-    // UCI "apply done" sentinel is absent when it fires, so a `set -e` abort or
-    // an SSH drop mid-apply triggers rollback, but a completed apply does not.
+    // Arm the watchdog before applying: it reverts only when the "apply done"
+    // sentinel is absent, so a mid-apply abort or SSH drop rolls back.
     let reload_cmds = reload_commands(managed_configs, service_map);
     script.push_str(&arm_watchdog(&reload_cmds, *watchdog_timeout));
     script.push_str(uci_commands);
     script.push('\n');
-    // UCI apply completed (set -e would have aborted otherwise). Mark it so the
-    // watchdog won't revert a good config; package installs run after this and
-    // are NOT watchdog-protected (they don't corrupt UCI config, and a package
-    // failure is caught by set -e -> run() returns Err).
+    // UCI apply completed. Mark it so the watchdog won't revert a good config.
+    // Package installs run after this point, outside watchdog protection.
     script.push_str("touch /tmp/.nuci-deploy-ok\n");
 
     if !package_commands.is_empty() {
@@ -206,8 +192,8 @@ pub fn build_remote_script(input: &RenderInput) -> String {
     }
 
     stage(&mut script, "reload");
-    // Success reload runs only after every prior stage completed (set -e would
-    // have exited first), so a failed apply never reloads a broken config.
+    // Only reached after every prior stage succeeded, so a failed apply never
+    // reloads a broken config.
     script.push_str(&render_success_reload(&reload_cmds));
 
     script
@@ -385,16 +371,13 @@ mod tests {
 
     #[test]
     fn root_password_fallback_quotes_special_chars() {
-        // The `passwd` fallback interpolates the password as a `printf` argument;
-        // a `'` in the password must be escaped, not break out of the single
-        // quotes. `%` and `\` must also stay literal (no format/escape expansion).
+        // `'` must be escaped in the `printf` arguments; `%` and `\` stay literal.
         let out = render_root_password("a'b%c\\d");
         assert!(
             out.contains("printf '%s\\n%s\\n' 'a'\\''b%c\\d' 'a'\\''b%c\\d'"),
             "got: {out}"
         );
-        // chpasswd path (primary) carries the password in a heredoc body: safe,
-        // printed verbatim.
+        // The primary `chpasswd` heredoc body is verbatim.
         assert!(
             out.contains("chpasswd <<'CHPWD'\nroot:a'b%c\\d\nCHPWD"),
             "got: {out}"

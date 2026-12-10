@@ -1,10 +1,10 @@
 //! Structured UCI command model and its renderer.
 //!
-//! Byte-equivalence contract: [`compile_and_render`] must emit exactly what
-//! `generator::serialize_uci` emits. Output format changes belong elsewhere.
+//! Ops render one `uci <verb>` line each so `set -e` aborts at the first failure.
 
-use crate::config::models::{Section, SectionData};
+use crate::config::models::Section;
 use crate::config::uci_key::{anonymous_option_key, named_option_key};
+use crate::config::uci_layout::SectionIndex;
 use crate::utils::error::ConfigError;
 use crate::utils::helpers::push_escaped_single_quotes;
 use indexmap::IndexMap;
@@ -18,7 +18,6 @@ pub enum UciSectionRef {
 }
 
 impl UciSectionRef {
-    /// Stable key addressing the section root (e.g. `network.lan`).
     fn key(&self) -> String {
         match self {
             UciSectionRef::Named { config, name } => format!("{config}.{name}"),
@@ -26,7 +25,6 @@ impl UciSectionRef {
     }
 }
 
-/// A scalar UCI value: a string, an integer, a boolean, or a list element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UciScalar {
     String(String),
@@ -34,7 +32,6 @@ pub enum UciScalar {
     Boolean(bool),
 }
 
-/// A UCI option value. A list option renders as repeated `add_list` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UciValue {
     Scalar(UciScalar),
@@ -42,7 +39,6 @@ pub enum UciValue {
 }
 
 impl UciValue {
-    /// Build a [`UciValue`] from JSON, rejecting the types UCI cannot store.
     fn try_from_json(val: &Value) -> Result<Self, ConfigError> {
         fn scalar(item: &Value) -> Result<UciScalar, ConfigError> {
             match item {
@@ -85,32 +81,39 @@ impl UciValue {
     }
 }
 
-/// A single UCI operation, rendered later by [`UciRenderer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UciCommand {
-    /// Existence-guarded delete: a missing section is a no-op under `set -e`.
-    DeleteNamed { section: UciSectionRef },
-    /// `add <config> <type>` for an anonymous section.
+    /// Guarded so a missing section does not abort the script under `set -e`.
+    DeleteNamed {
+        section: UciSectionRef,
+    },
     Add {
         config: String,
         section_type: String,
     },
-    /// Named-section type assignment, emitted unquoted (a fixed identifier).
-    SetSectionType { path: String, type_name: String },
-    /// `set <path>=<value>`.
-    Set { path: String, value: UciValue },
-    /// `add_list <path>=<value>`.
-    AddList { path: String, value: UciScalar },
+    SetSectionType {
+        path: String,
+        type_name: String,
+    },
+    Set {
+        path: String,
+        value: UciValue,
+    },
+    AddList {
+        path: String,
+        value: UciScalar,
+    },
 }
 
-/// Wipes every anonymous section of a type before it is rebuilt.
+/// Wipes every section of a type, named ones included, before it is rebuilt.
+///
+/// Emitted only for types that declare an anonymous list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UciWipe {
     pub config: String,
     pub section_type: String,
 }
 
-/// The complete UCI program for one config file: wipe block, then section body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigUciCommands {
     pub config: String,
@@ -118,7 +121,6 @@ pub struct ConfigUciCommands {
     pub body: Vec<UciCommand>,
 }
 
-/// Compile `Root.settings` into one [`ConfigUciCommands`] per config.
 pub fn compile_uci_commands(
     configs: &IndexMap<String, IndexMap<String, Section>>,
 ) -> Result<Vec<ConfigUciCommands>, ConfigError> {
@@ -128,12 +130,13 @@ pub fn compile_uci_commands(
         let mut wipes: Vec<UciWipe> = Vec::new();
         let mut body: Vec<UciCommand> = Vec::new();
         let mut wiped_types: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut index = SectionIndex::new();
 
         for (section_name, section) in sections {
             match section {
                 Section::List(arr) => {
                     for list_obj in arr {
-                        let ty = list_type_of(list_obj, section_name);
+                        let ty = list_obj.section_type.as_str();
                         if wiped_types.insert(ty.to_string()) {
                             wipes.push(UciWipe {
                                 config: config_name.clone(),
@@ -142,14 +145,9 @@ pub fn compile_uci_commands(
                         }
                     }
 
-                    // Anonymous sections are indexed per-type in UCI, so track a
-                    // separate counter for each type rather than the global position.
-                    let mut type_index: std::collections::HashMap<&str, usize> =
-                        std::collections::HashMap::new();
                     for list_obj in arr.iter() {
-                        let ty = list_type_of(list_obj, section_name);
-                        let idx = *type_index.entry(ty).or_insert(0);
-                        *type_index.get_mut(ty).unwrap() = idx + 1;
+                        let ty = list_obj.section_type.as_str();
+                        let idx = index.place_anonymous(ty);
 
                         body.push(UciCommand::Add {
                             config: config_name.clone(),
@@ -177,6 +175,7 @@ pub fn compile_uci_commands(
                         path: format!("{config_name}.{name}"),
                         type_name: ty,
                     });
+                    index.place_named(&section.section_type);
 
                     for (option_name, option) in &section.options {
                         let key = named_option_key(config_name, &name, option_name);
@@ -214,15 +213,6 @@ fn append_option(body: &mut Vec<UciCommand>, key: String, value: UciValue) {
     }
 }
 
-fn list_type_of<'a>(item: &'a SectionData, fallback: &'a str) -> &'a str {
-    if item.section_type.is_empty() {
-        fallback
-    } else {
-        &item.section_type
-    }
-}
-
-/// Renders a value as the quoted RHS of a `set`/`add_list` assignment.
 fn render_value_scalar(out: &mut String, scalar: &UciScalar) {
     match scalar {
         UciScalar::String(s) => {
@@ -239,7 +229,6 @@ fn render_value_scalar(out: &mut String, scalar: &UciScalar) {
     }
 }
 
-/// Renders [`UciCommand::Set`]'s payload without the `uci ` prefix.
 fn render_set_line(out: &mut String, path: &str, value: &UciValue) {
     match value {
         UciValue::Scalar(scalar) => {
@@ -257,17 +246,21 @@ fn render_set_line(out: &mut String, path: &str, value: &UciValue) {
     }
 }
 
-/// Renders one config into the bytes the previous `serialize_uci` produced.
+/// `@type[0]` re-indexes after each delete, so the loop drains every section of
+/// the type, named ones included.
+pub(crate) fn render_wipe(out: &mut String, config: &str, section_type: &str) {
+    let _ = writeln!(
+        out,
+        "while uci -q delete {config}.@{section_type}[0]; do :; done"
+    );
+}
+
 pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
     let config_name = &cmd.config;
 
     let mut shell_cmds = String::new();
     for wipe in &cmd.wipes {
-        let _ = writeln!(
-            shell_cmds,
-            "while uci -q delete {}.@{}[0]; do :; done",
-            wipe.config, wipe.section_type
-        );
+        render_wipe(&mut shell_cmds, &wipe.config, &wipe.section_type);
     }
 
     let mut uci_cmds = String::new();
@@ -300,21 +293,13 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
         }
     }
 
-    // Invariant: shell_cmds (anonymous-section wipe loops) is only emitted
-    // alongside uci_cmds, never on its own.
     debug_assert!(shell_cmds.is_empty() || !uci_cmds.is_empty());
     out.push_str(&shell_cmds);
 
     if !uci_cmds.is_empty() {
-        // Each UCI op is emitted as its own `uci <verb>` line (not a batch
-        // heredoc). `set -e` then aborts the script at the first failing op —
-        // `uci batch` can swallow an inner failure and still exit 0, which would
-        // wrongly report success. We `touch` the config first so the file exists
-        // for `set`/`add`, then commit per-config so a failing op can't reach
-        // this config's commit.
-        //
-        // Lines that are shell guards (`if …; then`, `fi`, …) are passed through
-        // verbatim; all other lines get the `uci ` prefix.
+        // `touch` first so `set`/`add` have a file, then commit per config so a
+        // failing op cannot reach this config's commit. Shell guards (`if …`)
+        // pass through verbatim; every other line gets the `uci ` prefix.
         let _ = writeln!(out, "touch /etc/config/{config_name}");
         for line in uci_cmds.lines() {
             if line.starts_with("if ")
@@ -331,7 +316,6 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
     }
 }
 
-/// Compile + render all configs, preserving the original ordering.
 pub fn compile_and_render(
     writer: &mut String,
     configs: &IndexMap<String, IndexMap<String, Section>>,
@@ -511,7 +495,6 @@ mod tests {
         assert!(out.contains("while uci -q delete firewall.@redirect[0]; do :; done"));
         assert!(out.contains("uci commit firewall"));
     }
-    /// Byte-exact check for heterogeneous multi-type output.
     #[test]
     fn heterogeneous_output_is_byte_exact() {
         let mut sections = IndexMap::new();
@@ -559,7 +542,6 @@ uci commit firewall
         assert_eq!(out, expected, "byte-exact mismatch:\n{out}");
     }
 
-    /// Byte-exact check for a named section, including the unquoted type line.
     #[test]
     fn named_section_output_is_byte_exact() {
         let cfg = named("network", "lan", "interface", &[("proto", "static")]);
@@ -576,7 +558,94 @@ uci commit network
         assert_eq!(out, expected, "byte-exact mismatch:\n{out}");
     }
 
-    /// No `uci batch` heredoc may be emitted — ops stay discrete for `set -e`.
+    #[test]
+    fn named_section_shifts_following_anonymous_index() {
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "docker".to_string(),
+            Section::Named(SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("docker".into()))]),
+            }),
+        );
+        sections.insert(
+            "zone".to_string(),
+            Section::List(vec![SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("lan".into()))]),
+            }]),
+        );
+        let mut configs = IndexMap::new();
+        configs.insert("firewall".to_string(), sections);
+
+        let mut out = String::new();
+        compile_and_render(&mut out, &configs).unwrap();
+
+        assert!(out.contains("uci set firewall.docker.name='docker'"));
+        assert!(out.contains("uci set firewall.@zone[1].name='lan'"));
+        assert!(!out.contains("firewall.@zone[0].name"));
+    }
+
+    #[test]
+    fn two_list_keys_of_same_type_share_one_counter() {
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "zone".to_string(),
+            Section::List(vec![SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("lan".into()))]),
+            }]),
+        );
+        sections.insert(
+            "zones".to_string(),
+            Section::List(vec![SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("guest".into()))]),
+            }]),
+        );
+        let mut configs = IndexMap::new();
+        configs.insert("firewall".to_string(), sections);
+
+        let mut out = String::new();
+        compile_and_render(&mut out, &configs).unwrap();
+
+        assert_eq!(
+            out.matches("while uci -q delete firewall.@zone[0]; do :; done")
+                .count(),
+            1,
+            "one wipe per type:\n{out}"
+        );
+        assert!(out.contains("firewall.@zone[0].name='lan'"), "{out}");
+        assert!(out.contains("firewall.@zone[1].name='guest'"), "{out}");
+    }
+
+    #[test]
+    fn anonymous_section_precedes_named_section_in_file_order() {
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "zone".to_string(),
+            Section::List(vec![SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("lan".into()))]),
+            }]),
+        );
+        sections.insert(
+            "docker".to_string(),
+            Section::Named(SectionData {
+                section_type: "zone".to_string(),
+                options: IndexMap::from([("name".to_string(), Value::String("docker".into()))]),
+            }),
+        );
+        let mut configs = IndexMap::new();
+        configs.insert("firewall".to_string(), sections);
+
+        let mut out = String::new();
+        compile_and_render(&mut out, &configs).unwrap();
+
+        assert!(out.contains("uci set firewall.@zone[0].name='lan'"));
+        assert!(out.contains("uci set firewall.docker.name='docker'"));
+    }
+
     #[test]
     fn never_emits_batch_heredoc() {
         let cfg = named("system", "system", "system", &[("hostname", "r")]);

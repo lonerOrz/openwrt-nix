@@ -1,7 +1,4 @@
-//! Local-package transfer and file-deploy rendering.
-//!
-//! `render_file_block` renders the remote file-write section; `transfer_packages`
-//! ships local packages as a tar through the injected `SshExec` transport.
+//! Remote file-write rendering and local-package transfer.
 
 use crate::utils::helpers::shell_quote;
 use std::path::Path;
@@ -17,19 +14,15 @@ pub fn render_file_block(files: &[File]) -> String {
         let dest = &file.path;
         let dir = Path::new(dest).parent().unwrap_or_else(|| Path::new("/"));
         let dir_str = dir.to_string_lossy();
-        // Paths are user-supplied and may contain spaces or single quotes, so
-        // every occurrence is shell-quoted (matching how packages are hardened
-        // via `RemotePath`). Naked `'{dest}'` would let a quote in a path break
-        // out of the argument and inject shell syntax.
+        // Paths are user-supplied and may hold spaces or single quotes, so every
+        // occurrence goes through `shell_quote`; a bare `'{dest}'` would let a
+        // quote in a path escape the argument and inject shell syntax.
         script.push_str(&format!("mkdir -p {}\n", shell_quote(&dir_str)));
 
         let dest_quoted = shell_quote(dest);
         let tmp_quoted = shell_quote(&format!("{dest}.tmp"));
-        // Idempotency guard: skip the rewrite if the existing file already
-        // matches the declared checksum. Inside, we write to `dest.tmp`, verify
-        // the written bytes (so a corrupted transfer cannot land), then atomically
-        // rename — a dropped connection or `set -e` abort mid-write leaves the
-        // production path untouched.
+        // Guard + staging: write `dest.tmp`, verify its bytes, then rename, so a
+        // dropped connection or `set -e` abort never touches the live path.
         let guard_open = match &file.checksum {
             Some(sum) => format!(
                 "if [ \"$(sha256sum {} 2>/dev/null | cut -d' ' -f1)\" != '{}' ]; then\n",
@@ -40,8 +33,8 @@ pub fn render_file_block(files: &[File]) -> String {
         let indent = if file.checksum.is_some() { "    " } else { "" };
         script.push_str(&guard_open);
 
-        // Busybox on minimal rootfs images may lack base64; text uses a POSIX
-        // heredoc, and only explicit base64 payloads are decoded (never re-encoded).
+        // Minimal rootfs images may lack base64: text goes through a POSIX
+        // heredoc, and only explicit base64 payloads are decoded.
         match &file.content {
             FileContent::Text(text) => {
                 script.push_str(&format!(
@@ -160,15 +153,12 @@ mod tests {
 
     #[test]
     fn quotes_path_with_single_quote() {
-        // A `'` in the path must be escaped inside the argument, not break the
-        // surrounding single quotes (which would let it inject shell syntax).
-        // `dir` is the parent (`/etc/foo'bar`); the file target is the full path.
+        // A `'` must be escaped inside the argument, never left to split it.
         let script = render_file_block(&[file("/etc/foo'bar/baz", "hi")]);
         assert!(
             script.contains("mkdir -p '/etc/foo'\\''bar'"),
             "got: {script}"
         );
-        // Writes to a .tmp staging path, then atomically renames into place.
         assert!(
             script.contains("cat > '/etc/foo'\\''bar/baz.tmp' <<'NUCI_FILE_0_EOF'"),
             "got: {script}"
@@ -177,14 +167,12 @@ mod tests {
             script.contains("mv -f '/etc/foo'\\''bar/baz.tmp' '/etc/foo'\\''bar/baz'"),
             "got: {script}"
         );
-        // Must NOT contain a bare unescaped quote that splits the argument.
         assert!(!script.contains("'/etc/foo'bar/baz"), "got: {script}");
     }
 
     #[test]
     fn quotes_path_with_space() {
-        // `mkdir -p` receives the *parent* dir; the file target keeps the full
-        // path. Both must be quoted when they contain spaces.
+        // `mkdir -p` gets the parent dir; the file target keeps the full path.
         let script = render_file_block(&[file("/etc/my dir/rc.local", "x")]);
         assert!(script.contains("mkdir -p '/etc/my dir'"), "got: {script}");
         assert!(
@@ -199,8 +187,6 @@ mod tests {
 
     #[test]
     fn plain_path_renders_unchanged() {
-        // No special chars -> output still writes through a .tmp staging file
-        // and renames into place (byte-identical result, safer update).
         let script = render_file_block(&[file("/etc/rc.local", "#!/bin/sh")]);
         assert!(script.contains("mkdir -p '/etc'"), "got: {script}");
         assert!(

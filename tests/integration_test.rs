@@ -12,10 +12,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-// Safety Invariant: Rust's std::env::set_var is thread-unsafe in multi-threaded
-// environments. This wrapper is safe here because SOPS_AGE_KEY_FILE is strictly
-// read-only during compile_config and diff::run, and the key path is deterministic
-// within a single test session.
+// `set_var` is thread-unsafe; the harness only ever writes this one
+// deterministic key path, so no reader can observe a torn value.
 fn with_sops_env<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
@@ -174,9 +172,8 @@ fn test_command_generation_apk() {
 #[tokio::test]
 async fn test_opkg_full_lifecycle() {
     let target = get_opkg_target().await;
-    // Initial setup deploys the FULL config (packages + feeds), since this test
-    // asserts package state. `reset_uci_state` is now UCI-only/offline-safe and
-    // no longer installs packages.
+    // Full config: this asserts package state, which `reset_uci_state` (UCI-only,
+    // offline) never installs.
     target.nuci_deploy(&opkg_json_path());
 
     assert_eq!(
@@ -271,9 +268,6 @@ async fn test_opkg_full_lifecycle() {
 #[tokio::test]
 async fn test_apk_full_lifecycle() {
     let target = get_apk_target().await;
-    // Initial setup deploys the FULL config (packages + repos), since this test
-    // asserts package state. `reset_uci_state` is now UCI-only/offline-safe and
-    // no longer installs packages.
     target.nuci_deploy(&apk_json_path());
 
     assert_eq!(
@@ -444,10 +438,9 @@ async fn test_diff_accuracy() {
 #[tokio::test]
 async fn test_smart_reload_fallback() {
     let target = get_opkg_target().await;
-    // Hold the container lock for the whole test. The deploy path detaches the
-    // reload as an async `( sleep 1; reload ) &`, so a neighboring test's
-    // deferred reload could otherwise fire after this test's deploy returns and
-    // contaminate /tmp/reload_history. Serializing setup+reload-wait avoids it.
+    // Hold the lock across setup and the reload wait: deploy detaches the reload
+    // as `( sleep 1; reload ) &`, so a neighbouring test's deferred reload would
+    // otherwise land in /tmp/reload_history.
     target.guarded(|| {
         target.sh_inner("rm -f /sbin/reload_config");
         target.sh_inner("mkdir -p /etc/init.d");
@@ -646,18 +639,14 @@ async fn test_unified_lifecycle() {
     );
 }
 
-/// Proves the shell-quoted payload parses back into the exact original value,
-/// which string snapshots cannot show. Covers spaces, single quote, backslash,
-/// leading `#`, `;`, `$` and Unicode, in scalars and list elements.
-/// Newline/tab/C0 are rejected at compile time; the empty string is
+/// Proves the shell-quoted payload parses back into the exact original value.
+/// Newline/tab/C0 are rejected at compile time, and an empty string is
 /// indistinguishable from a missing option at the shell level.
 #[tokio::test]
 async fn test_uci_value_roundtrip_on_real_target() {
     let target = get_opkg_target().await;
     target.reset_uci_state();
 
-    // One named section carrying every tricky scalar, plus a list option whose
-    // elements exercise the same characters at the `add_list` layer.
     let json = serde_json::json!({
         "packageManager": "opkg",
         "settings": {
@@ -680,8 +669,6 @@ async fn test_uci_value_roundtrip_on_real_target() {
     let path = write_tmp_json(json.to_string());
     let compiled = compile_config(&path, None, true, None).expect("config must compile");
 
-    // Apply exactly the rendered UCI batch — no deploy scaffolding, just the
-    // same bytes a real deploy would send for the UCI phase.
     target.sh(&format!("set -e\n{}", compiled.uci_batch));
 
     let cases: &[(&str, &str)] = &[
@@ -701,13 +688,9 @@ async fn test_uci_value_roundtrip_on_real_target() {
             "round-trip mismatch for {key}"
         );
     }
-    // List elements must round-trip too. `uci get list` returns the space-joined
-    // members, and UCI's display layer wraps any member containing whitespace in
-    // single quotes (so `a b` comes back as `'a b'`); members without whitespace
-    // are emitted verbatim even if they contain a quote (`it's`). The stored
-    // values are correct — assert the exact UCI display string (after trimming the
-    // transport newline), which proves the rendered `add_list` payloads came back
-    // byte-for-byte from `uci`.
+    // `uci get list` joins with spaces, and the display layer single-quotes only
+    // members containing whitespace (`a b` → `'a b'`). The exact display string is
+    // the proof that `add_list` payloads round-tripped byte-for-byte.
     let list_raw = target
         .uci_get("nuci_rt.vals.list")
         .unwrap_or_default()
@@ -750,7 +733,6 @@ async fn test_custom_file_text_apk() {
 
 #[test]
 fn test_hyphen_in_config_name_accepted() {
-    // Real OpenWrt config names (e.g. prometheus-node-exporter-lua) contain hyphens.
     let json = serde_json::json!({"packageManager": "opkg", "settings": {"my-config": {}}});
     let path = write_tmp_json(json.to_string());
     let result = compile_config(&path, None, true, None);
@@ -787,8 +769,6 @@ fn sha256_hex(data: &[u8]) -> String {
 #[tokio::test]
 async fn test_package_matrix_opkg_all_scenarios() {
     let target = get_opkg_target().await;
-    // Deploy the FULL config (packages + feeds) for setup; this test asserts
-    // package state, which `reset_uci_state` (UCI-only/offline-safe) no longer installs.
     target.nuci_deploy(&opkg_json_path());
 
     assert!(
@@ -804,8 +784,6 @@ async fn test_package_matrix_opkg_all_scenarios() {
 #[tokio::test]
 async fn test_package_matrix_apk_all_scenarios() {
     let target = get_apk_target().await;
-    // Deploy the FULL config (packages + repos) for setup; this test asserts
-    // package state, which `reset_uci_state` (UCI-only/offline-safe) no longer installs.
     target.nuci_deploy(&apk_json_path());
 
     assert!(
@@ -819,7 +797,7 @@ async fn test_package_matrix_apk_all_scenarios() {
 }
 
 /// Proves `--verbose` surfaces remote stdout: a `rawUci` probe echoes a marker
-/// that `deploy::run` prints under the flag and hides without it.
+/// that `deploy::run` prints only under the flag.
 #[tokio::test]
 async fn verbose_echoes_remote_stdout() {
     let target = get_opkg_target().await;
@@ -840,7 +818,6 @@ async fn verbose_echoes_remote_stdout() {
     let host = format!("root@{}", target.host);
     let identity = artifacts.ssh_key.to_string_lossy().into_owned();
 
-    // Verbose: remote stdout must reach the local process stdout.
     let verbose_out = target.guarded(|| {
         std::process::Command::new(bin)
             .args([
@@ -869,7 +846,6 @@ async fn verbose_echoes_remote_stdout() {
         "verbose deploy should echo remote 'uci show system' stdout, got:\n{stdout}"
     );
 
-    // Non-verbose: the same probe must NOT appear in local stdout.
     let quiet_out = target.guarded(|| {
         std::process::Command::new(bin)
             .args([
@@ -902,21 +878,14 @@ async fn verbose_echoes_remote_stdout() {
 async fn test_deploy_invalid_uci_fails_loudly() {
     let target = get_opkg_target().await;
     target.reset_uci_state();
-    // Baseline: the valid hostname from the base config is present.
     assert_eq!(
         target.uci_get("system.@system[0].hostname").as_deref(),
         Some("rauter")
     );
 
-    // A rawUci command that `uci` rejects (setting a non-existent section). Under
-    // `set -e` the deploy script must abort at this command and report failure
-    // via a non-zero exit, so `run()` returns Err — not a false success.
-    // A rawUci command that `uci` rejects unconditionally (malformed
-    // multi-level option path — fails even after the `touch /etc/config/<cfg>`
-    // the generator emits for rawUci). Under `set -e` the deploy script must
-    // abort at this command and report failure via a non-zero exit, so `run()`
-    // returns Err — not a false success. The `system` section mirrors the base
-    // config so no named-section orphan-delete corrupts the target first.
+    // A malformed multi-level option path fails even after the generator's
+    // `touch /etc/config/<cfg>`, so `set -e` must abort and make `run()` return
+    // Err. `system` mirrors the base config so no orphan-delete runs first.
     let json = serde_json::json!({
         "packageManager": "opkg",
         "settings": {
@@ -948,8 +917,8 @@ async fn test_deploy_invalid_uci_fails_loudly() {
         "a failing UCI command must make deploy fail, not report success"
     );
 
-    // Reconnect and confirm the failed op did NOT commit (acceptance: no
-    // subsequent commit, the rejected option is absent, target config intact).
+    // The failed op must not have committed: the rejected option is absent and
+    // the prior hostname is intact.
     target.wait_ssh(Duration::from_secs(10));
     assert!(
         !target.uci_exists("system.@system[0].hostname.extra"),
@@ -962,9 +931,6 @@ async fn test_deploy_invalid_uci_fails_loudly() {
     );
 }
 
-/// Real-UCI round-trip: a string snapshot only proves the text is unchanged, not
-/// that the commands are correct. Executing them on a real `uci` is the
-/// authoritative gate.
 fn sample_path(name: &str) -> PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -972,14 +938,13 @@ fn sample_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Real-UCI round-trip: a string snapshot only proves the text is unchanged, not
-/// that the commands are correct.
+/// A string snapshot only proves the text is unchanged, not that the commands
+/// are correct; executing them on a real `uci` is the authoritative gate.
 #[tokio::test]
 async fn test_compile_roundtrip_heterogeneous_anonymous_sections() {
     let target = get_opkg_target().await;
     target.reset_uci_state();
 
-    // Compile the committed heterogeneous sample (opkg backend, no sops).
     let compiled = with_sops_env(|| {
         nuci::compile::pipeline::compile_config(
             &sample_path("uci-heterogeneous.json"),
@@ -990,16 +955,11 @@ async fn test_compile_roundtrip_heterogeneous_anonymous_sections() {
         .expect("sample must compile")
     });
 
-    // Apply the generated UCI commands verbatim on the target. `set -e` mirrors
-    // the real deploy script: a malformed command aborts instead of silently
-    // producing wrong state.
+    // `set -e` mirrors the deploy script: a malformed command aborts.
     target.guarded(|| {
         target.sh_inner(&format!("set -e\n{}", compiled.uci_batch));
     });
 
-    // Per-type anonymous indexing (audit 1.1): rule/redirect/rule must yield
-    // @rule[0], @redirect[0], @rule[1] — and the generated commands actually
-    // commit all three sections with the right options/values.
     assert_eq!(
         target.uci_get("firewall.@rule[0].target").as_deref(),
         Some("ACCEPT")
@@ -1014,6 +974,80 @@ async fn test_compile_roundtrip_heterogeneous_anonymous_sections() {
     );
     assert!(!target.uci_exists("firewall.@rule[2]"));
     assert!(!target.uci_exists("firewall.@redirect[1]"));
+}
+
+/// `@zone[N]` counts named sections too, so the anonymous zone lands at index 1
+/// after the named `docker` zone.
+#[tokio::test]
+async fn test_compile_roundtrip_mixed_named_and_anonymous_sections() {
+    let target = get_opkg_target().await;
+    target.reset_uci_state();
+
+    let compiled = with_sops_env(|| {
+        nuci::compile::pipeline::compile_config(
+            &sample_path("uci-mixed-named-anonymous.json"),
+            None,
+            true,
+            Some(nuci::config::models::PkgBackend::Opkg),
+        )
+        .expect("sample must compile")
+    });
+
+    target.guarded(|| {
+        target.sh_inner(&format!("set -e\n{}", compiled.uci_batch));
+    });
+
+    assert_eq!(
+        target.uci_get("firewall.docker.name").as_deref(),
+        Some("docker")
+    );
+    assert_eq!(
+        target.uci_get("firewall.docker.input").as_deref(),
+        Some("ACCEPT")
+    );
+    assert_eq!(
+        target.uci_get("firewall.@zone[1].name").as_deref(),
+        Some("lan")
+    );
+    assert_eq!(
+        target.uci_get("firewall.@zone[1].input").as_deref(),
+        Some("REJECT")
+    );
+}
+
+/// The orphan pass lives in `deploy::run`, not in the compiled `uci_batch`, so
+/// only a real deploy proves a dropped anonymous list is wiped.
+#[tokio::test]
+async fn test_deploy_wipes_anonymous_sections_no_longer_declared() {
+    let target = get_opkg_target().await;
+    target.reset_uci_state();
+
+    target.nuci_deploy(&sample_path("uci-anon-scratch.json"));
+    assert_eq!(
+        target.uci_get("nuci_test.@thing[0].name").as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        target.uci_get("nuci_test.@thing[1].name").as_deref(),
+        Some("b")
+    );
+
+    // `@type[N]` also counts named sections, so `@thing[0]` here resolves to the
+    // named `marker` section; count sections instead of probing a path.
+    target.nuci_deploy(&sample_path("uci-named-scratch.json"));
+    let remaining = target.sh("uci show nuci_test");
+    assert_eq!(
+        count_uci_sections(&remaining),
+        1,
+        "stale anonymous section survived: {remaining}"
+    );
+    assert_eq!(
+        target.uci_get("nuci_test.marker.name").as_deref(),
+        Some("only")
+    );
+
+    target.sh("uci -q delete nuci_test.marker; uci commit nuci_test");
+    target.reset_uci_state();
 }
 
 #[tokio::test]
@@ -1049,18 +1083,16 @@ async fn test_compile_roundtrip_basic_scalar_config() {
     );
 }
 
-/// A local `.apk` must install, clean up, and abort the deploy on failure.
+/// A local `.apk` must install and be cleaned up from the device.
 #[tokio::test]
 async fn test_apk_local_package_install_and_cleanup() {
     let target = get_apk_target().await;
-    // Deploy the FULL config (packages + repos) for setup so the apk repositories
-    // are written; this test fetches a local .apk from a repo, which the
-    // UCI-only `reset_uci_state` no longer configures.
+    // Full config, not `reset_uci_state`: the local `.apk` is fetched from a repo
+    // that only the full config writes.
     target.nuci_deploy(&apk_json_path());
 
-    // Fetch a small, already-available package inside the container so the test
-    // needs no extra network egress. Stage it on the device, copy it out with the
-    // engine, then remove the device copy (transfer_packages re-uploads it).
+    // Fetching inside the container needs no extra network egress; removing the
+    // device copy afterwards is safe because `transfer_packages` re-uploads it.
     let pkg_name = "tar";
     let staged = format!("/tmp/{pkg_name}.apk");
     assert!(
@@ -1087,8 +1119,6 @@ async fn test_apk_local_package_install_and_cleanup() {
         "local .apk not staged for deploy"
     );
 
-    // Minimal config: only a local package, no UCI, so the deploy path is the
-    // local-package flow exclusively.
     let json = sandbox_dir.join("local_pkg_apk.json");
     std::fs::write(
         &json,
@@ -1104,8 +1134,8 @@ async fn test_apk_local_package_install_and_cleanup() {
     )
     .unwrap();
 
-    // Ensure it is NOT installed before deploy (tar is on the image as a dep of
-    // something? verify and remove to make the test deterministic).
+    // The image may ship `tar` as a dependency; purge it so the deploy is what
+    // installs it.
     target.sh(&format!(
         "apk del --purge {pkg_name} >/dev/null 2>&1 || true"
     ));

@@ -1,8 +1,7 @@
 use crate::utils::error::ConfigError;
 
-/// A package name matching `[A-Za-z0-9][A-Za-z0-9.+_-]*`.
-///
-/// The charset excludes shell syntax, so a call site cannot smuggle it in.
+/// A package name matching `[A-Za-z0-9][A-Za-z0-9.+_-]*`; the charset excludes
+/// shell syntax, so a call site cannot smuggle it in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageName(String);
 
@@ -43,7 +42,7 @@ pub enum PackageAction {
 }
 
 impl PackageAction {
-    /// A lone `-` or an invalid name is a config error, never a silent skip.
+    /// Rejects a lone `-` or an invalid name instead of skipping the spec.
     pub fn parse(spec: &str) -> Result<Self, ConfigError> {
         match spec.strip_prefix('-') {
             Some(name) => Ok(Self::Remove(PackageName::try_from(name)?)),

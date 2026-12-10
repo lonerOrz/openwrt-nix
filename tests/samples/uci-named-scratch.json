@@ -1,0 +1,8 @@
+{
+  "packageManager": "opkg",
+  "settings": {
+    "nuci_test": {
+      "marker": { "_type": "thing", "name": "only" }
+    }
+  }
+}

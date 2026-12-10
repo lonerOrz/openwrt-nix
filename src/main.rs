@@ -39,7 +39,7 @@ enum Command {
             long,
             default_value_t = 22,
             overrides_with = "port",
-            help = "SSH port of the target [default: 22]"
+            help = "SSH port of the target"
         )]
         port: u16,
         #[arg(
@@ -59,14 +59,14 @@ enum Command {
             long,
             default_value_t = 60,
             overrides_with = "watchdog_timeout",
-            help = "Watchdog timeout in seconds before rollback triggers [default: 60]"
+            help = "Watchdog timeout in seconds before rollback triggers"
         )]
         watchdog_timeout: u64,
         #[arg(
             short,
             long,
             overrides_with = "verbose",
-            help = "Verbose: per-stage banners and remote set -x tracing"
+            help = "Print per-stage banners and enable remote set -x tracing"
         )]
         verbose: bool,
     },
@@ -84,7 +84,7 @@ enum Command {
             long,
             default_value_t = 22,
             overrides_with = "port",
-            help = "SSH port of the target [default: 22]"
+            help = "SSH port of the target"
         )]
         port: u16,
         #[arg(
@@ -102,7 +102,7 @@ enum Command {
             short,
             long,
             overrides_with = "verbose",
-            help = "Verbose: per-stage banners and remote set -x tracing"
+            help = "Print per-stage banners and enable remote set -x tracing"
         )]
         verbose: bool,
     },
@@ -190,11 +190,9 @@ fn main() {
 fn run_compile(json_path: &Path, secrets_dir: Option<&Path>, skip_sops: bool, with_packages: bool) {
     match compile_config(json_path, secrets_dir, skip_sops, None) {
         Ok(compiled) => {
-            // Default: emit only the UCI batch. `nuci compile` output is consumed
-            // verbatim as a shell script by `99-nuci-bootstrap` (firmware builds),
-            // which must not contain package-manager commands — those are baked
-            // into the image by the imagebuilder and would fail at first boot.
-            // `--with-packages` adds the package operations for human/CI audit.
+            // `99-nuci-bootstrap` runs this output verbatim at first boot, and
+            // package-manager commands there would fail (the imagebuilder bakes
+            // packages into the image), so `--with-packages` is opt-in.
             print!("{}", compiled.uci_batch);
             if with_packages && !compiled.package_commands.is_empty() {
                 println!(
@@ -234,8 +232,8 @@ mod tests {
         }
     }
 
-    /// A repeated flag must resolve to the last occurrence, so a CLI value can
-    /// override the same flag injected by the Nix module.
+    /// The Nix module injects its flags before the CLI passthrough, so a repeated
+    /// flag must resolve to the last occurrence and the CLI value wins.
     #[test]
     fn repeated_flags_resolve_to_the_last_occurrence() {
         let (port, identity, verbose, _) = deploy(&[
@@ -258,8 +256,6 @@ mod tests {
         assert_eq!(timeout, 99);
     }
 
-    /// The Nix module injects its flags before the CLI passthrough, so the CLI
-    /// value must win. This mirrors the generated script's argument order.
     #[test]
     fn cli_value_overrides_the_module_injected_one() {
         let (port, identity, verbose, timeout) = deploy(&[
@@ -284,14 +280,12 @@ mod tests {
         assert!(!verbose);
     }
 
-    /// A repeated boolean flag stays enabled instead of erroring out.
     #[test]
     fn repeated_bool_flag_stays_enabled() {
         let (_, _, verbose, _) = deploy(&["--verbose", "--verbose"]);
         assert!(verbose);
     }
 
-    /// Without a repeat, the defaults still apply.
     #[test]
     fn defaults_apply_when_flags_are_absent() {
         let (port, identity, verbose, timeout) = deploy(&[]);
