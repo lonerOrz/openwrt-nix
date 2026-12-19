@@ -14,8 +14,12 @@ pub(crate) fn set_line(key: &str, value: &str) -> String {
     format!("uci set {key}={value}")
 }
 
-pub(crate) fn add(config: &str, ty: &str) -> String {
-    format!("uci add {config} {ty}")
+/// Shell variable holding the ID of the section `add_captured` created.
+pub(crate) const ADDED_SECTION: &str = "_nuci_section";
+
+/// Adds an anonymous section and stores its ID in `ADDED_SECTION`.
+pub(crate) fn add_captured(config: &str, ty: &str) -> String {
+    format!("{ADDED_SECTION}=$(uci add {config} {ty})")
 }
 
 pub(crate) fn add_list(key: &str, value: &str) -> String {

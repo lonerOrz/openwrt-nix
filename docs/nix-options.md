@@ -28,7 +28,7 @@
 | `uci.settings` | `(pkgs.formats.json {}).type` | `{}`    | UCI configuration, as config → section → option.                                                                                    |
 | `uci.remove`   | `listOf str`                  | `[]`    | Named sections to delete, as `"config.section"`. The delete is guarded, so a second deploy is a no-op. Only named sections qualify. |
 
-`deploy` touches only what `settings` declares and `remove` names. Every other section in the config file is left alone. Declaring a list replaces all anonymous sections of that type and keeps named sections of the same type. To delete a named section, list it in `remove`.
+`deploy` touches only what `settings` declares and `remove` names. Every other section in the config file is left alone. Declaring a list replaces all anonymous sections of that type and keeps named sections of the same type. Each new anonymous section gets its options through the ID `uci add` returns, so a kept named section is never written to. To delete a named section, list it in `remove`.
 
 ## Packages
 
