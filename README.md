@@ -19,6 +19,19 @@ Nix (writeUci) ──► uci.json ──► nuci compile/diff/deploy ──► S
 ## Quick Start
 
 ```bash
+nix profile add github:lonerOrz/openwrt-nix
+nix build --out-link uci.json --impure --expr "$(cat <<'EOL'
+let
+  flake = builtins.getFlake "github:lonerOrz/openwrt-nix";
+  system = builtins.currentSystem;
+  pkgs = import flake.inputs.nixpkgs { inherit system; };
+  uci = pkgs.callPackage (flake + "/nix") {
+    inherit (flake.inputs) openwrt-imagebuilder;
+  };
+in
+(uci.writeUci ./uci.nix).json
+EOL
+)"
 nuci diff   ./uci.json --target root@router          # Read-only diff
 nuci deploy ./uci.json --target root@router --force  # Deploy with rollback net
 nuci deploy ./uci.json --target root@router -v      # Deploy with stage banners & tracing
