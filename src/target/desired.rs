@@ -7,6 +7,7 @@ use crate::config::models::Section;
 use crate::config::uci_key::{
     anonymous_option_key, anonymous_section_key, named_option_key, named_section_key,
 };
+use crate::config::uci_layout::SectionIndex;
 use indexmap::IndexMap;
 
 /// \u{1f} (Unit Separator) cannot occur in a UCI value, so it delimits list
@@ -36,6 +37,8 @@ struct PlannedSection {
     name: Option<String>,
     ty: String,
     options: IndexMap<String, String>,
+    /// A named section deploy leaves alone. It counts in `@type[N]` but is not compared.
+    kept: bool,
 }
 
 type Plan = BTreeMap<String, Vec<PlannedSection>>;
@@ -50,8 +53,9 @@ pub(crate) struct Desired {
 pub(crate) fn desired(
     settings: &IndexMap<String, IndexMap<String, Section>>,
     raw_uci: &[String],
+    kept: &KeptSections,
 ) -> Desired {
-    let mut plan = plan_settings(settings);
+    let mut plan = plan_settings(settings, kept);
     let mut removed = BTreeSet::new();
     // Keys under sections the plan does not hold: `rawUci` can address a section
     // that only exists on the target.
@@ -70,16 +74,31 @@ pub(crate) fn desired(
     Desired { map, removed }
 }
 
-fn plan_settings(configs: &IndexMap<String, IndexMap<String, Section>>) -> Plan {
+fn plan_settings(
+    configs: &IndexMap<String, IndexMap<String, Section>>,
+    kept: &KeptSections,
+) -> Plan {
     let mut plan = Plan::new();
     for (config, sections) in configs {
-        let mut planned = Vec::new();
+        // Deploy appends every section it writes, so the kept ones come first.
+        let mut planned: Vec<PlannedSection> = kept
+            .get(config)
+            .into_iter()
+            .flatten()
+            .map(|(name, ty)| PlannedSection {
+                name: Some(name.clone()),
+                ty: ty.clone(),
+                options: IndexMap::new(),
+                kept: true,
+            })
+            .collect();
         for (name, section) in sections {
             match section {
                 Section::Named(section) => planned.push(PlannedSection {
                     name: Some(name.clone()),
                     ty: section.section_type.clone(),
                     options: options_of(&section.options),
+                    kept: false,
                 }),
                 Section::List(items) => {
                     for item in items {
@@ -87,6 +106,7 @@ fn plan_settings(configs: &IndexMap<String, IndexMap<String, Section>>) -> Plan 
                             name: None,
                             ty: item.section_type.clone(),
                             options: options_of(&item.options),
+                            kept: false,
                         });
                     }
                 }
@@ -108,21 +128,21 @@ fn options_of(options: &IndexMap<String, serde_json::Value>) -> IndexMap<String,
 fn render(plan: &Plan) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (config, sections) in plan {
-        let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut index = SectionIndex::new();
         for section in sections {
             let ty = section.ty.as_str();
             match &section.name {
                 Some(name) => {
-                    *next.entry(ty).or_insert(0) += 1;
-                    map.insert(named_section_key(config, name), section.ty.clone());
+                    index.place_named(ty);
+                    if !section.kept {
+                        map.insert(named_section_key(config, name), section.ty.clone());
+                    }
                     for (opt, value) in &section.options {
                         map.insert(named_option_key(config, name, opt), value.clone());
                     }
                 }
                 None => {
-                    let counter = next.entry(ty).or_insert(0);
-                    let idx = *counter;
-                    *counter += 1;
+                    let idx = index.place_anonymous(ty);
                     map.insert(anonymous_section_key(config, ty, idx), section.ty.clone());
                     for (opt, value) in &section.options {
                         map.insert(anonymous_option_key(config, ty, idx, opt), value.clone());
@@ -152,6 +172,67 @@ pub(crate) fn declared_list_types(
         .collect()
 }
 
+/// Named sections per config, as `(name, type)` in file order.
+pub(crate) type KeptSections = BTreeMap<String, Vec<(String, String)>>;
+
+/// Named sections on the target that deploy leaves in place although they share
+/// a type with a declared list. UCI counts them in that list's `@type[N]`.
+pub(crate) fn kept_sections(
+    settings: &IndexMap<String, IndexMap<String, Section>>,
+    remove: &[String],
+    uci_show: &str,
+) -> KeptSections {
+    let lists = declared_list_types(settings);
+    let mut kept = KeptSections::new();
+    for line in record_lines(uci_show) {
+        let Some((key, ty)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let Some((config, name)) = key.split_once('.') else {
+            continue;
+        };
+        if name.contains('.') || name.starts_with('@') {
+            continue;
+        }
+        // A list key is only a label, so a target section of that name is kept.
+        let declared = settings
+            .get(config)
+            .and_then(|sections| sections.get(name))
+            .is_some_and(|section| matches!(section, Section::Named(_)));
+        if declared
+            || remove.iter().any(|entry| entry == key)
+            || !lists.contains(&format!("{config}.@{ty}"))
+        {
+            continue;
+        }
+        kept.entry(config.to_string())
+            .or_default()
+            .push((name.to_string(), ty.to_string()));
+    }
+    kept
+}
+
+/// The lines of `uci show` output that start a record. A quoted value can span
+/// lines, and its continuation lines are skipped.
+fn record_lines(uci_show: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    uci_show.lines().filter(move |line| {
+        let starts_record = !quoted;
+        // Outside quotes `uci show` escapes only a quote, as `\'`.
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => quoted = !quoted,
+                '\\' if !quoted => {
+                    chars.next();
+                }
+                _ => {}
+            }
+        }
+        starts_record
+    })
+}
+
 enum RawUciOp {
     Set { path: String, value: String },
     AddList { path: String, value: String },
@@ -179,7 +260,11 @@ fn apply_op(
                         .options
                         .insert(opt.to_string(), value);
                 }
-                (Some(idx), None) => plan.get_mut(config).expect("resolved")[idx].ty = value,
+                (Some(idx), None) => {
+                    let section = &mut plan.get_mut(config).expect("resolved")[idx];
+                    section.ty = value;
+                    section.kept = false;
+                }
                 (None, None) if !section.starts_with('@') => {
                     plan.entry(config.to_string())
                         .or_default()
@@ -187,6 +272,7 @@ fn apply_op(
                             name: Some(section.to_string()),
                             ty: value,
                             options: IndexMap::new(),
+                            kept: false,
                         });
                 }
                 (None, _) => {
@@ -241,6 +327,7 @@ fn apply_op(
                 name: None,
                 ty,
                 options: IndexMap::new(),
+                kept: false,
             });
         }
         RawUciOp::Rename { path, name } => {
@@ -250,7 +337,9 @@ fn apply_op(
             let Some(idx) = resolve(plan, config, section) else {
                 return;
             };
-            plan.get_mut(config).expect("resolved")[idx].name = Some(name);
+            let section = &mut plan.get_mut(config).expect("resolved")[idx];
+            section.name = Some(name);
+            section.kept = false;
             removed.insert(path);
         }
         RawUciOp::Reorder { path, pos } => {
@@ -445,6 +534,14 @@ mod tests {
     use crate::config::models::{Section, SectionData};
     use serde_json::Value;
 
+    /// The desired state on a target without kept named sections.
+    fn plain(
+        settings: &IndexMap<String, IndexMap<String, Section>>,
+        raw_uci: &[String],
+    ) -> Desired {
+        desired(settings, raw_uci, &KeptSections::new())
+    }
+
     fn options(pairs: &[(&str, &str)]) -> IndexMap<String, Value> {
         pairs
             .iter()
@@ -482,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_alone_match_the_generator_index() {
+    fn named_sections_count_in_the_list_index() {
         let settings = one(
             "firewall",
             vec![
@@ -490,7 +587,7 @@ mod tests {
                 ("zone", anon("zone", &[("name", "lan")])),
             ],
         );
-        let d = desired(&settings, &[]);
+        let d = plain(&settings, &[]);
         assert_eq!(get(&d, "firewall.docker"), Some("zone"));
         assert_eq!(get(&d, "firewall.@zone[1].name"), Some("lan"));
         assert!(!d.map.contains_key("firewall.@zone[0]"));
@@ -502,14 +599,14 @@ mod tests {
             "network",
             vec![("lan", named("interface", &[("proto", "static")]))],
         );
-        let d = desired(&settings, &["uci set network.lan.proto='pppoe'".into()]);
+        let d = plain(&settings, &["uci set network.lan.proto='pppoe'".into()]);
         assert_eq!(get(&d, "network.lan.proto"), Some("pppoe"));
     }
 
     #[test]
     fn raw_set_reaches_a_section_only_the_target_has() {
         let settings = one("firewall", vec![]);
-        let d = desired(&settings, &["uci set firewall.@rule[0].dest='wan'".into()]);
+        let d = plain(&settings, &["uci set firewall.@rule[0].dest='wan'".into()]);
         assert_eq!(get(&d, "firewall.@rule[0].dest"), Some("wan"));
         assert!(d.removed.is_empty());
     }
@@ -517,7 +614,7 @@ mod tests {
     #[test]
     fn raw_add_list_appends_with_the_list_separator() {
         let settings = one("firewall", vec![("zone", anon("zone", &[("name", "lan")]))]);
-        let d = desired(
+        let d = plain(
             &settings,
             &[
                 "uci add_list firewall.@zone[0].network='wan'".into(),
@@ -533,7 +630,7 @@ mod tests {
             "network",
             vec![("lan", named("interface", &[("proto", "static")]))],
         );
-        let d = desired(&settings, &["uci delete network.lan".into()]);
+        let d = plain(&settings, &["uci delete network.lan".into()]);
         assert!(!d.map.keys().any(|k| k.starts_with("network.lan")));
         assert!(d.removed.contains("network.lan"));
     }
@@ -544,7 +641,7 @@ mod tests {
             "firewall",
             vec![("rule", anon("rule", &[("target", "ACCEPT")]))],
         );
-        let d = desired(&settings, &["uci add firewall rule".into()]);
+        let d = plain(&settings, &["uci add firewall rule".into()]);
         assert_eq!(get(&d, "firewall.@rule[0].target"), Some("ACCEPT"));
         assert_eq!(get(&d, "firewall.@rule[1]"), Some("rule"));
     }
@@ -558,7 +655,7 @@ mod tests {
                 ("iface", anon("interface", &[("proto", "dhcp")])),
             ],
         );
-        let d = desired(&settings, &["uci rename network.lan=lan0".into()]);
+        let d = plain(&settings, &["uci rename network.lan=lan0".into()]);
         assert_eq!(get(&d, "network.lan0.proto"), Some("static"));
         assert!(!d.map.contains_key("network.lan"));
         assert!(d.removed.contains("network.lan"));
@@ -583,7 +680,7 @@ mod tests {
                 ]),
             )],
         );
-        let d = desired(&settings, &["uci reorder wireless.@wifi-iface[0]=1".into()]);
+        let d = plain(&settings, &["uci reorder wireless.@wifi-iface[0]=1".into()]);
         assert_eq!(get(&d, "wireless.@wifi-iface[0].ssid"), Some("b"));
         assert_eq!(get(&d, "wireless.@wifi-iface[1].ssid"), Some("a"));
     }
@@ -592,22 +689,19 @@ mod tests {
     fn shell_quoting_is_honoured() {
         let settings = one("x", vec![]);
         assert_eq!(
-            get(
-                &desired(&settings, &["uci set x.y.z='a b'".into()]),
-                "x.y.z"
-            ),
+            get(&plain(&settings, &["uci set x.y.z='a b'".into()]), "x.y.z"),
             Some("a b")
         );
         assert_eq!(
             get(
-                &desired(&settings, &["uci set x.y.z='a'\\''b'".into()]),
+                &plain(&settings, &["uci set x.y.z='a'\\''b'".into()]),
                 "x.y.z"
             ),
             Some("a'b")
         );
         assert_eq!(
             get(
-                &desired(&settings, &["uci set x.y.z=\"a b\"".into()]),
+                &plain(&settings, &["uci set x.y.z=\"a b\"".into()]),
                 "x.y.z"
             ),
             Some("a b")
@@ -617,7 +711,7 @@ mod tests {
     #[test]
     fn unknown_verbs_and_malformed_lines_are_ignored() {
         let settings = one("x", vec![]);
-        let d = desired(
+        let d = plain(
             &settings,
             &[
                 "uci commit x".into(),
@@ -626,6 +720,105 @@ mod tests {
             ],
         );
         assert!(d.map.is_empty());
+    }
+
+    #[test]
+    fn kept_sections_are_undeclared_named_sections_of_a_list_type() {
+        let settings = one(
+            "firewall",
+            vec![
+                ("docker", named("zone", &[])),
+                ("zones", anon("zone", &[])),
+                ("rules", anon("rule", &[])),
+            ],
+        );
+        let show = "firewall.foo=zone\nfirewall.foo.name='pkg'\nfirewall.docker=zone\n\
+                    firewall.old=zone\nfirewall.@zone[3]=zone\nfirewall.ssh=rule\n\
+                    firewall.main=defaults\nnetwork.lan=interface";
+        let kept = kept_sections(&settings, &["firewall.old".into()], show);
+        let expected = KeptSections::from([(
+            "firewall".to_string(),
+            vec![
+                ("foo".to_string(), "zone".to_string()),
+                ("ssh".to_string(), "rule".to_string()),
+            ],
+        )]);
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn a_list_key_does_not_hide_a_kept_section_of_that_name() {
+        let settings = one(
+            "firewall",
+            vec![("zones", anon("zone", &[("name", "lan")]))],
+        );
+        let kept = kept_sections(&settings, &[], "firewall.zones=zone");
+        let expected = KeptSections::from([(
+            "firewall".to_string(),
+            vec![("zones".to_string(), "zone".to_string())],
+        )]);
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn kept_sections_skip_lines_inside_a_quoted_value() {
+        let settings = one(
+            "firewall",
+            vec![("zones", anon("zone", &[("name", "lan")]))],
+        );
+        let show = "firewall.main=defaults\nfirewall.main.desc='header\nfirewall.fake=zone\n\
+                    footer'\nfirewall.it=zone\nfirewall.it.note='it'\\''s'\nfirewall.@zone[1]=zone";
+        let kept = kept_sections(&settings, &[], show);
+        let expected = KeptSections::from([(
+            "firewall".to_string(),
+            vec![("it".to_string(), "zone".to_string())],
+        )]);
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn raw_type_change_on_a_kept_section_is_compared() {
+        let settings = one(
+            "firewall",
+            vec![("zones", anon("zone", &[("name", "lan")]))],
+        );
+        let kept = KeptSections::from([(
+            "firewall".to_string(),
+            vec![("foo".to_string(), "zone".to_string())],
+        )]);
+        let d = desired(&settings, &["uci set firewall.foo=rule".to_string()], &kept);
+        assert_eq!(get(&d, "firewall.foo"), Some("rule"));
+    }
+
+    #[test]
+    fn kept_sections_shift_the_list_and_are_not_compared() {
+        let settings = one(
+            "firewall",
+            vec![("zones", anon("zone", &[("name", "lan")]))],
+        );
+        let kept = KeptSections::from([(
+            "firewall".to_string(),
+            vec![("foo".to_string(), "zone".to_string())],
+        )]);
+        let d = desired(&settings, &[], &kept);
+        assert_eq!(get(&d, "firewall.@zone[1].name"), Some("lan"));
+        assert!(!d.map.contains_key("firewall.@zone[0]"));
+        assert!(!d.map.contains_key("firewall.foo"));
+    }
+
+    #[test]
+    fn raw_index_counts_kept_sections() {
+        let settings = one(
+            "firewall",
+            vec![("zones", anon("zone", &[("name", "lan")]))],
+        );
+        let kept = KeptSections::from([(
+            "firewall".to_string(),
+            vec![("foo".to_string(), "zone".to_string())],
+        )]);
+        let raw = ["uci set firewall.@zone[1].input='ACCEPT'".to_string()];
+        let d = desired(&settings, &raw, &kept);
+        assert_eq!(get(&d, "firewall.@zone[1].input"), Some("ACCEPT"));
     }
 
     #[test]

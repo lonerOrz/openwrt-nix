@@ -253,7 +253,7 @@ pub(crate) fn serialize_package_management(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::uci::{compile_and_render, render_wipe};
+    use crate::compile::uci::{added, compile_and_render, render_wipe};
     use crate::config::models::{Section, SectionData};
     use indexmap::IndexMap;
     use serde_json::Value;
@@ -312,10 +312,7 @@ mod tests {
         let mut w = String::new();
         compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("add dropbear dropbear"));
-        assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
-        assert!(w.contains("uci add dropbear dropbear"));
-        assert!(w.contains("uci set dropbear.@dropbear[0].Port='22'"));
+        assert!(w.contains(&added("dropbear", "dropbear", &[("Port", "22")])));
         assert!(w.contains("uci commit dropbear"));
         assert!(!w.contains("uci batch"));
     }
@@ -399,14 +396,12 @@ mod tests {
 
         assert!(w.contains(wipe("firewall", "rule").as_str()));
         assert!(w.contains(wipe("firewall", "redirect").as_str()));
-        assert!(w.contains("add firewall rule"));
-        assert!(w.contains("add firewall redirect"));
-        assert!(w.contains("set firewall.@rule[0]"));
-        assert!(w.contains("set firewall.@redirect[0]"));
+        assert!(w.contains(&added("firewall", "rule", &[("target", "ACCEPT")])));
+        assert!(w.contains(&added("firewall", "redirect", &[("dest", "lan")])));
     }
 
     #[test]
-    fn serialize_heterogeneous_list_indexes_per_type() {
+    fn serialize_heterogeneous_list_sets_options_after_each_add() {
         let mut configs = IndexMap::new();
         let mut sections = IndexMap::new();
         sections.insert(
@@ -431,10 +426,14 @@ mod tests {
         let mut w = String::new();
         compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("set firewall.@rule[0]"));
-        assert!(w.contains("set firewall.@redirect[0]"));
-        assert!(w.contains("set firewall.@rule[1]"));
-        assert!(!w.contains("@rule[2]"));
+        let expected = [
+            added("firewall", "rule", &[("target", "ACCEPT")]),
+            added("firewall", "redirect", &[("dest", "lan")]),
+            added("firewall", "rule", &[("target", "DROP")]),
+        ]
+        .concat();
+        assert!(w.contains(&expected), "{w}");
+        assert!(!w.contains("@rule["), "{w}");
     }
 
     #[test]
@@ -463,13 +462,17 @@ mod tests {
         let mut w = String::new();
         compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("set firewall.@redirect[0]"));
-        assert!(w.contains("set firewall.@rule[0]"));
-        assert!(w.contains("set firewall.@redirect[1]"));
+        let expected = [
+            added("firewall", "redirect", &[("dest", "lan")]),
+            added("firewall", "rule", &[("target", "ACCEPT")]),
+            added("firewall", "redirect", &[("dest", "wan")]),
+        ]
+        .concat();
+        assert!(w.contains(&expected), "{w}");
     }
 
     #[test]
-    fn serialize_homogeneous_list_counts_from_zero() {
+    fn serialize_homogeneous_list_adds_each_item() {
         let mut configs = IndexMap::new();
         let mut sections = IndexMap::new();
         sections.insert(
@@ -490,9 +493,12 @@ mod tests {
         let mut w = String::new();
         compile_and_render(&mut w, &configs).unwrap();
 
-        assert!(w.contains("set firewall.@rule[0]"));
-        assert!(w.contains("set firewall.@rule[1]"));
-        assert!(!w.contains("@rule[2]"));
+        let expected = [
+            added("firewall", "rule", &[("target", "ACCEPT")]),
+            added("firewall", "rule", &[("target", "DROP")]),
+        ]
+        .concat();
+        assert!(w.contains(&expected), "{w}");
     }
 
     #[test]
@@ -558,8 +564,8 @@ mod tests {
         compile_and_render(&mut w, &configs).unwrap();
 
         assert_eq!(w.matches("add dropbear dropbear").count(), 2);
-        assert!(w.contains("set dropbear.@dropbear[0].Port='22'"));
-        assert!(w.contains("set dropbear.@dropbear[1].Port='2222'"));
+        assert!(w.contains(&added("dropbear", "dropbear", &[("Port", "22")])));
+        assert!(w.contains(&added("dropbear", "dropbear", &[("Port", "2222")])));
     }
 
     #[test]
@@ -581,8 +587,7 @@ mod tests {
         compile_and_render(&mut w, &configs).unwrap();
 
         assert!(w.contains(wipe("network", "interface").as_str()));
-        assert!(w.contains("add network interface"));
-        assert!(w.contains("set network.@interface[0].proto='static'"));
+        assert!(w.contains(&added("network", "interface", &[("proto", "static")])));
     }
 
     #[test]

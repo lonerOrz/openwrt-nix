@@ -8,7 +8,7 @@ use crate::compile::pipeline::compile_config;
 use crate::compile::secrets::SecretPolicy;
 use crate::config::models::PkgBackend;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
-use crate::target::desired::desired;
+use crate::target::desired::{KeptSections, desired, kept_sections};
 use crate::target::diff::{parse_services, parse_uci_show};
 use crate::utils::error::NuciError;
 /// Removes the staging script and watchdog pid file on early return; RAII, dropped
@@ -259,6 +259,7 @@ pub fn run(
 
     let mut service_map = BTreeMap::new();
     let mut remote_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut kept = KeptSections::new();
 
     if !managed_refs.is_empty() {
         let discovery_cmd = cmd::svc::discovery(&managed_refs);
@@ -275,6 +276,11 @@ pub fn run(
 
         service_map = parse_services(services_output);
         remote_map = parse_uci_show(uci_output);
+        kept = kept_sections(
+            &compiled.resolved_root.settings,
+            compiled.resolved_root.remove.as_deref().unwrap_or_default(),
+            uci_output,
+        );
     }
 
     let desired_map = desired(
@@ -284,6 +290,7 @@ pub fn run(
             .raw_uci
             .as_deref()
             .unwrap_or_default(),
+        &kept,
     )
     .map;
     // Deploy touches only what the config declares, so extra keys on the target
@@ -697,6 +704,41 @@ mod tests {
             ssh.calls.borrow().len(),
             1,
             "a matching declared state must skip even with extra target sections"
+        );
+    }
+
+    #[test]
+    fn deploy_skips_when_a_kept_named_section_precedes_the_list() {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(
+            br#"{
+                "packageManager": "opkg",
+                "settings": {
+                    "firewall": { "zones": [ { "_type": "zone", "name": "lan" } ] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ssh = ShowSsh {
+            uci_show: "firewall.foo=zone\nfirewall.foo.name='pkg'\nfirewall.@zone[1]=zone\nfirewall.@zone[1].name='lan'"
+                .to_string(),
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+
+        run(
+            f.path(),
+            "root@127.0.0.1",
+            &deploy_config(false),
+            None,
+            &ssh,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ssh.calls.borrow().len(),
+            1,
+            "the list sits after the kept named section, so the target is in sync"
         );
     }
 

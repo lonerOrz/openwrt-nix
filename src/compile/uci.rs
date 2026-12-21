@@ -1,11 +1,10 @@
 //! Structured UCI command model and its renderer.
 //!
-//! Ops render one `uci <verb>` line each so `set -e` aborts at the first failure.
+//! Ops render one shell command each so `set -e` aborts at the first failure.
 
 use crate::cmd;
 use crate::config::models::Section;
-use crate::config::uci_key::{anonymous_option_key, named_option_key};
-use crate::config::uci_layout::SectionIndex;
+use crate::config::uci_key::{added_option_key, named_option_key};
 use crate::shell::{guard, push_escaped_single_quotes};
 use crate::utils::error::NuciError;
 use indexmap::IndexMap;
@@ -88,6 +87,8 @@ pub enum UciCommand {
     DeleteNamed {
         section: UciSectionRef,
     },
+    /// Adds an anonymous section and keeps its ID for the options that follow.
+    /// `@type[N]` would also count named sections the target keeps.
     Add {
         config: String,
         section_type: String,
@@ -130,7 +131,6 @@ pub fn compile_uci_commands(
         let mut wipes: Vec<UciWipe> = Vec::new();
         let mut body: Vec<UciCommand> = Vec::new();
         let mut wiped_types: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut index = SectionIndex::new();
 
         for (section_name, section) in sections {
             match section {
@@ -147,15 +147,13 @@ pub fn compile_uci_commands(
 
                     for list_obj in arr.iter() {
                         let ty = list_obj.section_type.as_str();
-                        let idx = index.place_anonymous(ty);
-
                         body.push(UciCommand::Add {
                             config: config_name.clone(),
                             section_type: ty.to_string(),
                         });
 
                         for (option_name, option) in &list_obj.options {
-                            let key = anonymous_option_key(config_name, ty, idx, option_name);
+                            let key = added_option_key(config_name, option_name);
                             let value = UciValue::try_from_json(option)?;
                             append_option(&mut body, key, value);
                         }
@@ -175,7 +173,6 @@ pub fn compile_uci_commands(
                         path: format!("{config_name}.{name}"),
                         type_name: ty,
                     });
-                    index.place_named(&section.section_type);
 
                     for (option_name, option) in &section.options {
                         let key = named_option_key(config_name, &name, option_name);
@@ -273,7 +270,7 @@ pub fn render_config(out: &mut String, cmd: &ConfigUciCommands) {
                 config,
                 section_type,
             } => {
-                uci_cmds.push_str(&cmd::uci::add(config, section_type));
+                uci_cmds.push_str(&cmd::uci::add_captured(config, section_type));
                 uci_cmds.push('\n');
             }
             UciCommand::SetSectionType { path, type_name } => {
@@ -313,6 +310,18 @@ pub fn compile_and_render(
         render_config(writer, &cmd);
     }
     Ok(())
+}
+
+/// The lines that add one anonymous section and set its options.
+#[cfg(test)]
+pub(crate) fn added(config: &str, ty: &str, opts: &[(&str, &str)]) -> String {
+    let mut out = format!("{}\n", cmd::uci::add_captured(config, ty));
+    for (opt, value) in opts {
+        let key = added_option_key(config, opt);
+        out.push_str(&cmd::uci::set_line(&key, &format!("'{value}'")));
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -463,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_section_per_type_index() {
+    fn anonymous_options_follow_their_add() {
         let mut sections = IndexMap::new();
         let mut rule1 = IndexMap::new();
         rule1.insert("target".to_string(), Value::String("ACCEPT".into()));
@@ -493,9 +502,9 @@ mod tests {
 
         let mut out = String::new();
         compile_and_render(&mut out, &configs).unwrap();
-        assert!(out.contains("set firewall.@rule[0].target='ACCEPT'"));
-        assert!(out.contains("set firewall.@redirect[0].dest='lan'"));
-        assert!(out.contains("set firewall.@rule[1].target='DROP'"));
+        assert!(out.contains(&added("firewall", "rule", &[("target", "ACCEPT")])));
+        assert!(out.contains(&added("firewall", "redirect", &[("dest", "lan")])));
+        assert!(out.contains(&added("firewall", "rule", &[("target", "DROP")])));
         assert!(out.contains(wipe("firewall", "rule").as_str()));
         assert!(out.contains(wipe("firewall", "redirect").as_str()));
         assert!(out.contains("uci commit firewall"));
@@ -534,12 +543,12 @@ mod tests {
 
         let expected = format!(
             "{}{}touch /etc/config/firewall
-uci add firewall rule
-uci set firewall.@rule[0].target='ACCEPT'
-uci add firewall redirect
-uci set firewall.@redirect[0].dest='lan'
-uci add firewall rule
-uci set firewall.@rule[1].target='DROP'
+_nuci_section=$(uci add firewall rule)
+uci set firewall.${{_nuci_section}}.target='ACCEPT'
+_nuci_section=$(uci add firewall redirect)
+uci set firewall.${{_nuci_section}}.dest='lan'
+_nuci_section=$(uci add firewall rule)
+uci set firewall.${{_nuci_section}}.target='DROP'
 uci commit firewall
 ",
             wipe("firewall", "rule"),
@@ -565,7 +574,7 @@ uci commit network
     }
 
     #[test]
-    fn named_section_shifts_following_anonymous_index() {
+    fn anonymous_options_ignore_named_sections_of_the_type() {
         let mut sections = IndexMap::new();
         sections.insert(
             "docker".to_string(),
@@ -588,12 +597,12 @@ uci commit network
         compile_and_render(&mut out, &configs).unwrap();
 
         assert!(out.contains("uci set firewall.docker.name='docker'"));
-        assert!(out.contains("uci set firewall.@zone[1].name='lan'"));
-        assert!(!out.contains("firewall.@zone[0].name"));
+        assert!(out.contains(&added("firewall", "zone", &[("name", "lan")])));
+        assert!(!out.contains("@zone["), "{out}");
     }
 
     #[test]
-    fn two_list_keys_of_same_type_share_one_counter() {
+    fn two_list_keys_of_same_type_share_one_wipe() {
         let mut sections = IndexMap::new();
         sections.insert(
             "zone".to_string(),
@@ -620,8 +629,14 @@ uci commit network
             1,
             "one wipe per type:\n{out}"
         );
-        assert!(out.contains("firewall.@zone[0].name='lan'"), "{out}");
-        assert!(out.contains("firewall.@zone[1].name='guest'"), "{out}");
+        assert!(
+            out.contains(&added("firewall", "zone", &[("name", "lan")])),
+            "{out}"
+        );
+        assert!(
+            out.contains(&added("firewall", "zone", &[("name", "guest")])),
+            "{out}"
+        );
     }
 
     #[test]
@@ -647,7 +662,7 @@ uci commit network
         let mut out = String::new();
         compile_and_render(&mut out, &configs).unwrap();
 
-        assert!(out.contains("uci set firewall.@zone[0].name='lan'"));
+        assert!(out.contains(&added("firewall", "zone", &[("name", "lan")])));
         assert!(out.contains("uci set firewall.docker.name='docker'"));
     }
 
