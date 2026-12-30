@@ -1,4 +1,5 @@
-use crate::cmd::uci::ADDED_SECTION;
+/// Shell variable holding the ID of the section `cmd::uci::add_captured` created.
+pub(crate) const ADDED_SECTION: &str = "_nuci_section";
 
 pub(crate) fn named_section_key(config: &str, name: &str) -> String {
     format!("{config}.{name}")

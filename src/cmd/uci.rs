@@ -1,3 +1,5 @@
+use crate::config::uci_key::ADDED_SECTION;
+
 pub(crate) fn get(key: &str) -> String {
     format!("uci -q get {key}")
 }
@@ -13,9 +15,6 @@ pub(crate) fn delete(key: &str) -> String {
 pub(crate) fn set_line(key: &str, value: &str) -> String {
     format!("uci set {key}={value}")
 }
-
-/// Shell variable holding the ID of the section `add_captured` created.
-pub(crate) const ADDED_SECTION: &str = "_nuci_section";
 
 /// Adds an anonymous section and stores its ID in `ADDED_SECTION`.
 pub(crate) fn add_captured(config: &str, ty: &str) -> String {
