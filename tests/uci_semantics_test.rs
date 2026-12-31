@@ -151,6 +151,30 @@ async fn test_compile_roundtrip_mixed_named_and_anonymous_sections() {
     );
 }
 
+/// A named section of a declared list type stays, and `@thing[N]` counts it.
+/// The list's options must go into the sections deploy adds, not into it.
+#[tokio::test]
+async fn test_deploy_keeps_named_section_of_a_list_type() {
+    let target = get_opkg_target().await;
+    target.reset_uci_state();
+
+    target.sh("touch /etc/config/nuci_test; \
+         uci set nuci_test.kept=thing; uci set nuci_test.kept.name='pkg'; \
+         uci add nuci_test thing; uci set nuci_test.@thing[-1].name='old'; \
+         uci commit nuci_test");
+    target.nuci_deploy(&sample("uci-anon-kept-named.json"));
+
+    assert_eq!(
+        target.uci_get("nuci_test.kept.name").as_deref(),
+        Some("pkg")
+    );
+    assert_eq!(
+        target.uci_get("nuci_test.@thing[1].name").as_deref(),
+        Some("a")
+    );
+    assert!(!target.uci_exists("nuci_test.@thing[2]"));
+}
+
 /// A declared list is rebuilt from scratch; anonymous sections of its type are
 /// wiped even when a later config declares that type only as a named section.
 #[tokio::test]

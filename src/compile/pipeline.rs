@@ -1032,6 +1032,7 @@ mod tests {
 #[cfg(test)]
 mod snapshots {
     use super::*;
+    use crate::compile::uci::added;
     use std::path::PathBuf;
 
     fn sample(name: &str) -> PathBuf {
@@ -1109,27 +1110,17 @@ mod snapshots {
     }
 
     #[test]
-    fn snapshot_uci_heterogeneous_per_type_indexing() {
+    fn snapshot_uci_heterogeneous_options_follow_each_add() {
         let out = compile_sample("uci-heterogeneous.json", PkgBackend::Opkg);
-        assert!(out.plan.render().contains("add firewall rule"));
-        assert!(out.plan.render().contains("add firewall redirect"));
-        assert!(
-            out.plan
-                .render()
-                .contains("set firewall.@rule[0].target='ACCEPT'")
-        );
-        assert!(
-            out.plan
-                .render()
-                .contains("set firewall.@redirect[0].dest='lan'")
-        );
-        assert!(
-            out.plan
-                .render()
-                .contains("set firewall.@rule[1].target='DROP'")
-        );
-        assert!(!out.plan.render().contains("@rule[2]"));
-        assert!(!out.plan.render().contains("@redirect[1]"));
+        let plan = out.plan.render();
+        let expected = [
+            added("firewall", "rule", &[("target", "ACCEPT")]),
+            added("firewall", "redirect", &[("dest", "lan")]),
+            added("firewall", "rule", &[("target", "DROP")]),
+        ]
+        .concat();
+        assert!(plan.contains(&expected), "{plan}");
+        assert!(!plan.contains("@rule["), "{plan}");
     }
 
     #[test]

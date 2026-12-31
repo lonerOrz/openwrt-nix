@@ -9,7 +9,9 @@ use crate::config::package::PackageAction;
 use crate::config::uci_key::anonymous_section_type;
 use crate::target::capabilities::{discover_package_manager, resolve_backend};
 use crate::target::deploy::{SshExec, secret_policy};
-use crate::target::desired::{Desired, LIST_SEP, declared_list_types, desired, raw_uci_configs};
+use crate::target::desired::{
+    Desired, LIST_SEP, declared_list_types, desired, kept_sections, raw_uci_configs,
+};
 use crate::utils::error::NuciError;
 
 pub(crate) fn parse_package_state(output: &str) -> BTreeMap<String, bool> {
@@ -198,21 +200,11 @@ pub(crate) fn run_with(
         secret_policy(config.no_sops, config.require_resolved),
         None,
     )?;
-    // Comparison must use plaintext: a rotated secret changes the value, and a
-    // masked comparison would report every secret as unchanged.
     let raw_uci = compiled
         .resolved_root
         .raw_uci
         .as_deref()
         .unwrap_or_default();
-    let Desired {
-        map: desired_map,
-        removed,
-    } = desired(&compiled.resolved_root.settings, raw_uci);
-    let masked_desired: BTreeMap<String, String> = desired_map
-        .iter()
-        .map(|(key, value)| (key.clone(), compiled.secrets.redact(value)))
-        .collect();
 
     let wiped = declared_list_types(&compiled.resolved_root.settings);
 
@@ -252,6 +244,21 @@ pub(crate) fn run_with(
     let services_output = parts.next().unwrap_or("");
 
     let remote = parse_uci_show(uci_output);
+    let kept = kept_sections(
+        &compiled.resolved_root.settings,
+        compiled.resolved_root.remove.as_deref().unwrap_or_default(),
+        uci_output,
+    );
+    // Comparison must use plaintext: a rotated secret changes the value, and a
+    // masked comparison would report every secret as unchanged.
+    let Desired {
+        map: desired_map,
+        removed,
+    } = desired(&compiled.resolved_root.settings, raw_uci, &kept);
+    let masked_desired: BTreeMap<String, String> = desired_map
+        .iter()
+        .map(|(key, value)| (key.clone(), compiled.secrets.redact(value)))
+        .collect();
     let service_map = parse_services(services_output);
 
     // The target's package manager wins; probe only when packages are declared,
@@ -529,7 +536,7 @@ pub(crate) fn run_with(
 mod tests {
     use super::*;
     use crate::target::deploy::DeployConfig;
-    use crate::target::desired::val_str;
+    use crate::target::desired::{KeptSections, val_str};
 
     struct DiffSsh {
         uci_show: String,
@@ -738,6 +745,29 @@ mod tests {
         assert!(
             report.contains("1 key(s) deploy leaves untouched were ignored"),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn kept_named_section_shifts_the_compared_list_index() {
+        // Deploy keeps `firewall.foo` and appends the list after it.
+        let config = r#"{"packageManager":"opkg","settings":{"firewall":{"zones":[{"_type":"zone","name":"lan"}]}}}"#;
+        let before = run_with_uci(
+            config,
+            "firewall.foo=zone\nfirewall.foo.name='pkg'\nfirewall.@zone[1]=zone\nfirewall.@zone[1].name='old'",
+        );
+        assert!(before.contains("- firewall.@zone[1].name=old"), "{before}");
+        assert!(before.contains("+ firewall.@zone[1].name=lan"), "{before}");
+        assert!(!before.contains("firewall.foo"), "{before}");
+        assert!(!before.contains("@zone[0]"), "{before}");
+
+        let after = run_with_uci(
+            config,
+            "firewall.foo=zone\nfirewall.foo.name='pkg'\nfirewall.@zone[1]=zone\nfirewall.@zone[1].name='lan'",
+        );
+        assert!(
+            after.contains("0 to add, 0 to remove, 0 to change"),
+            "{after}"
         );
     }
 
@@ -983,7 +1013,7 @@ mod tests {
         let mut configs = IndexMap::new();
         configs.insert("firewall".into(), sections);
 
-        let map = desired(&configs, &[]).map;
+        let map = desired(&configs, &[], &KeptSections::new()).map;
         assert!(map.contains_key("firewall.@rule[0]"));
         assert!(map.contains_key("firewall.@redirect[0]"));
         assert!(map.contains_key("firewall.@rule[1]"));
@@ -1025,7 +1055,7 @@ mod tests {
         let mut configs = IndexMap::new();
         configs.insert("firewall".into(), sections);
 
-        let map = desired(&configs, &[]).map;
+        let map = desired(&configs, &[], &KeptSections::new()).map;
         assert_eq!(map.get("firewall.docker"), Some(&"zone".to_string()));
         assert_eq!(map.get("firewall.docker.name"), Some(&"docker".to_string()));
         assert_eq!(map.get("firewall.@zone[1].name"), Some(&"lan".to_string()));

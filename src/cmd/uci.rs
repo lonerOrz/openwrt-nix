@@ -1,3 +1,5 @@
+use crate::config::uci_key::ADDED_SECTION;
+
 pub(crate) fn get(key: &str) -> String {
     format!("uci -q get {key}")
 }
@@ -14,8 +16,9 @@ pub(crate) fn set_line(key: &str, value: &str) -> String {
     format!("uci set {key}={value}")
 }
 
-pub(crate) fn add(config: &str, ty: &str) -> String {
-    format!("uci add {config} {ty}")
+/// Adds an anonymous section and stores its ID in `ADDED_SECTION`.
+pub(crate) fn add_captured(config: &str, ty: &str) -> String {
+    format!("{ADDED_SECTION}=$(uci add {config} {ty})")
 }
 
 pub(crate) fn add_list(key: &str, value: &str) -> String {

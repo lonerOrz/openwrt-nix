@@ -21,7 +21,7 @@ fn test_command_generation_opkg() {
             "missing add system system"
         );
         assert!(
-            out.contains("set system.@system[0].hostname='rauter'"),
+            out.contains("set system.${_nuci_section}.hostname='rauter'"),
             "missing hostname"
         );
         assert!(
@@ -53,7 +53,7 @@ fn test_command_generation_apk() {
             "missing add system system"
         );
         assert!(
-            out.contains("set system.@system[0].hostname='rauter-apk'"),
+            out.contains("set system.${_nuci_section}.hostname='rauter-apk'"),
             "missing apk hostname"
         );
         assert!(

@@ -1,5 +1,6 @@
 //! `@type[N]` counts every section of a type in file order, named ones
-//! included. The generator and the read-only diff both derive it here.
+//! included. `diff` and the deploy up-to-date check derive it here to compare
+//! against `uci show`.
 
 use std::collections::HashMap;
 

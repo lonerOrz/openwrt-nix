@@ -1,3 +1,6 @@
+/// Shell variable holding the ID of the section `cmd::uci::add_captured` created.
+pub(crate) const ADDED_SECTION: &str = "_nuci_section";
+
 pub(crate) fn named_section_key(config: &str, name: &str) -> String {
     format!("{config}.{name}")
 }
@@ -12,6 +15,11 @@ pub(crate) fn named_option_key(config: &str, name: &str, opt: &str) -> String {
 
 pub(crate) fn anonymous_option_key(config: &str, ty: &str, idx: usize, opt: &str) -> String {
     format!("{config}.@{ty}[{idx}].{opt}")
+}
+
+/// An option of the section `cmd::uci::add_captured` just created.
+pub(crate) fn added_option_key(config: &str, opt: &str) -> String {
+    format!("{config}.${{{ADDED_SECTION}}}.{opt}")
 }
 
 /// Splits an anonymous `uci show` key into `(config, type)`; accepts

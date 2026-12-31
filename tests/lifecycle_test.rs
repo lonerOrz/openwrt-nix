@@ -47,7 +47,7 @@ async fn test_opkg_full_lifecycle() {
     assert!(
         target
             .sh("cat /etc/opkg/customfeeds.conf")
-            .contains("archive.openwrt.org"),
+            .contains("downloads.openwrt.org"),
         "opkg customfeeds.conf should use the configured OpenWrt feed"
     );
 
